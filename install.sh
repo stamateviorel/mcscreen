@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# mcscreen installer. Run it from a clone, or straight from GitHub:
+#
+#   curl -fsSL https://raw.githubusercontent.com/stamateviorel/mcscreen/main/install.sh | bash
+#
+# It installs the mcscreen binary to ~/.local/bin and adds the top bar and
+# F-key bindings to ~/.screenrc. Safe to run again (it just updates).
+set -euo pipefail
+
+REPO="stamateviorel/mcscreen"
+RAW="https://raw.githubusercontent.com/$REPO/main"
+BIN_DIR="${MCSCREEN_BIN_DIR:-$HOME/.local/bin}"
+BIN="$BIN_DIR/mcscreen"
+
+say()  { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m!!\033[0m  %s\n' "$*" >&2; }
+die()  { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+
+fetch() { # fetch <url> <destination>
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$1" -o "$2"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$2" "$1"
+    else
+        die "need curl or wget to download files"
+    fi
+}
+
+# Directory of this script when run from a clone; empty when piped from curl.
+SRC_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+[ "$(uname -s)" = "Linux" ] || die "mcscreen only supports Linux"
+
+# ── 1. GNU screen ───────────────────────────────────────────────────────────
+if ! command -v screen >/dev/null 2>&1; then
+    say "GNU screen is not installed - trying to install it (may ask for your sudo password)"
+    if   command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y screen
+    elif command -v dnf     >/dev/null 2>&1; then sudo dnf install -y screen
+    elif command -v yum     >/dev/null 2>&1; then sudo yum install -y screen
+    elif command -v pacman  >/dev/null 2>&1; then sudo pacman -S --noconfirm screen
+    elif command -v zypper  >/dev/null 2>&1; then sudo zypper install -y screen
+    elif command -v apk     >/dev/null 2>&1; then sudo apk add screen
+    else die "please install GNU screen with your package manager, then run this again"
+    fi
+    command -v screen >/dev/null 2>&1 || die "screen is still missing - install it and run this again"
+fi
+
+# ── 2. the mcscreen binary ──────────────────────────────────────────────────
+build_from_source() {
+    say "Building mcscreen from source"
+    if ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
+        . "$HOME/.cargo/env"
+    fi
+    command -v cargo >/dev/null 2>&1 || die "no ready-made binary for $(uname -m) and Rust is not installed.
+       Install Rust from https://rustup.rs and run this again."
+    command -v cc >/dev/null 2>&1 || die "a C compiler is needed to build (e.g. sudo apt install build-essential)"
+    local src="$SRC_DIR"
+    if [ -z "$src" ] || [ ! -f "$src/Cargo.toml" ]; then
+        command -v git >/dev/null 2>&1 || die "git is needed to download the source"
+        git clone --depth 1 "https://github.com/$REPO.git" "$WORK/src"
+        src="$WORK/src"
+    fi
+    (cd "$src" && cargo build --release)
+    cp "$src/target/release/mcscreen" "$WORK/mcscreen"
+}
+
+got_binary=0
+if [ "${MCSCREEN_FROM_SOURCE:-0}" != "1" ] && [ "$(uname -m)" = "x86_64" ]; then
+    say "Downloading the ready-made mcscreen binary"
+    if fetch "https://github.com/$REPO/releases/latest/download/mcscreen-x86_64-linux" "$WORK/mcscreen" \
+        && chmod +x "$WORK/mcscreen" && "$WORK/mcscreen" --version >/dev/null 2>&1; then
+        got_binary=1
+    else
+        warn "download failed - falling back to building from source"
+    fi
+fi
+[ "$got_binary" = 1 ] || build_from_source
+
+mkdir -p "$BIN_DIR"
+install -m 755 "$WORK/mcscreen" "$BIN"
+say "Installed $("$BIN" --version) to $BIN"
+
+# ── 3. ~/.screenrc (top bar + F-keys) ───────────────────────────────────────
+if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/install-screenrc.sh" ]; then
+    bash "$SRC_DIR/install-screenrc.sh"
+else
+    fetch "$RAW/install-screenrc.sh" "$WORK/install-screenrc.sh"
+    bash "$WORK/install-screenrc.sh"
+fi
+
+# ── 4. make sure the command is found ───────────────────────────────────────
+case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *)
+        if [ "$BIN_DIR" = "$HOME/.local/bin" ] && ! grep -qs 'added by mcscreen installer' "$HOME/.bashrc"; then
+            printf '\nexport PATH="$HOME/.local/bin:$PATH"  # added by mcscreen installer\n' >> "$HOME/.bashrc"
+            say "Added ~/.local/bin to your PATH in ~/.bashrc"
+        fi
+        warn "Open a new terminal (or run:  source ~/.bashrc ) before typing mcscreen."
+        ;;
+esac
+
+cat <<EOF
+
+Done. Start it with:   mcscreen
+
+  Up/Down   choose a session        F7   new session
+  Enter     open the session        F4   rename      F8  kill
+  F12       (inside a session) come back to mcscreen
+  F10 / q   quit - your sessions keep running
+EOF

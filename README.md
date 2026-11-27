@@ -26,16 +26,57 @@ written in Rust with `ratatui` and `crossterm`.
 
 ## Install
 
-Requires GNU `screen` and a Rust toolchain.
+One command, on any Linux machine:
 
 ```sh
-cargo build --release
-install -m 755 target/release/mcscreen ~/.local/bin/mcscreen
-./install-screenrc.sh        # adds the top bar and F-key bindings to ~/.screenrc
+curl -fsSL https://raw.githubusercontent.com/stamateviorel/mcscreen/main/install.sh | bash
 ```
 
-`install-screenrc.sh` writes a marked block into `~/.screenrc` and replaces
-that block when re-run, leaving the rest of the file alone.
+Then type `mcscreen`. That is all.
+
+What the installer does:
+
+1. Installs GNU `screen` if it is missing (asks for your sudo password).
+2. Puts the `mcscreen` program in `~/.local/bin`. On normal 64-bit PCs and
+   servers (x86_64) it downloads a ready-made binary, so you do **not** need
+   Rust. On other machines it builds from source (needs Rust and `git`).
+3. Adds the top bar and the F2/F3/F4/F12 keys to `~/.screenrc`. Only a marked
+   block is written; the rest of the file is left alone.
+4. Adds `~/.local/bin` to your `PATH` if needed.
+
+Run the same command again any time to update.
+
+## Quick guide
+
+1. Type `mcscreen`. You see your sessions on the left, a preview on the right.
+2. No sessions yet? Press **F7**, type a name, press Enter. You are now inside
+   the new session and can work as in any terminal.
+3. Press **F12** to go back to mcscreen. The session keeps running.
+4. Pick a session with the arrow keys and press **Enter** to go back into it.
+5. Inside a session, **F2** opens another tab, **F3**/**F4** switch tabs. The
+   bar at the top shows the tabs.
+6. **F10** or `q` leaves mcscreen. Your sessions keep running in the
+   background, even if you log out; start `mcscreen` again to return to them.
+7. To really end a session: select it and press **F8**, then `y`.
+
+## Troubleshooting
+
+- **`mcscreen: command not found`** - open a new terminal, or run
+  `source ~/.bashrc`, or start it as `~/.local/bin/mcscreen`.
+- **The F-keys do nothing inside an old session** - open it once from mcscreen
+  with Enter; that adds the bar and keys to it.
+- **Building from source instead** - clone the repository and run
+  `MCSCREEN_FROM_SOURCE=1 ./install.sh` (needs Rust from https://rustup.rs and
+  a C compiler).
+
+## Uninstall
+
+```sh
+rm ~/.local/bin/mcscreen
+```
+
+and delete the lines between `# >>> mcscreen >>>` and `# <<< mcscreen <<<` in
+`~/.screenrc`.
 
 ## Notes
 
