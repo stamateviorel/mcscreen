@@ -45,7 +45,15 @@ What the installer does:
    block is written; the rest of the file is left alone.
 4. Adds `~/.local/bin` to your `PATH` if needed.
 
-Run the same command again any time to update.
+## Update
+
+```sh
+mcscreen --update
+```
+
+This downloads and installs the newest version. (On versions before 0.2.1,
+run the install command above again instead - it does the same.) Running
+sessions are not affected.
 
 ## Quick guide
 

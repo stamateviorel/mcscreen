@@ -52,7 +52,9 @@ const HELP: &str = "\
 mcscreen - Midnight Commander-style manager for GNU screen sessions
 
 USAGE:
-    mcscreen [--help | --version]
+    mcscreen [--help | --version | --update]
+
+    mcscreen --update   download and install the newest version
 
 KEYS:
     Up/Down, j/k   Select session          Home/End   First / last
@@ -1019,6 +1021,39 @@ fn run(term: &mut Term, app: &mut App) -> io::Result<()> {
     }
 }
 
+const INSTALLER_URL: &str =
+    "https://raw.githubusercontent.com/stamateviorel/mcscreen/main/install.sh";
+
+/// Run the official installer, which replaces this binary with the newest
+/// release (in the directory this binary lives in).
+fn self_update() -> i32 {
+    println!("Current version: mcscreen {}", env!("CARGO_PKG_VERSION"));
+    let script = format!(
+        "set -e; if command -v curl >/dev/null 2>&1; then curl -fsSL {u}; \
+         else wget -qO- {u}; fi | bash",
+        u = INSTALLER_URL
+    );
+    let mut cmd = Command::new("bash");
+    cmd.args(["-o", "pipefail", "-c", &script]);
+    if let Some(dir) = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    {
+        cmd.env("MCSCREEN_BIN_DIR", dir);
+    }
+    match cmd.status() {
+        Ok(st) if st.success() => 0,
+        Ok(_) => {
+            eprintln!("mcscreen: update failed");
+            1
+        }
+        Err(e) => {
+            eprintln!("mcscreen: cannot run bash: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -1031,6 +1066,7 @@ fn main() {
             println!("mcscreen {}", env!("CARGO_PKG_VERSION"));
             return;
         }
+        Some("--update") | Some("update") => std::process::exit(self_update()),
         Some(other) => {
             eprintln!("mcscreen: unknown argument '{other}'\n\n{HELP}");
             std::process::exit(2);
