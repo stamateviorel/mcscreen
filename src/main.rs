@@ -1,0 +1,988 @@
+//! mcscreen - a Midnight Commander-style TUI for managing GNU screen sessions.
+
+use std::{
+    env, fs,
+    io::{self, Stdout},
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+    process::{Command, ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use crossterm::{
+    cursor,
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{
+    backend::CrosstermBackend,
+    layout::{Alignment, Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, TableState},
+    Frame, Terminal,
+};
+
+type Term = Terminal<CrosstermBackend<Stdout>>;
+
+const PREVIEW_LINES: usize = 15;
+const AUTO_REFRESH: Duration = Duration::from_secs(2);
+const MAX_NAME_LEN: usize = 64;
+/// Panel background. Black instead of the classic mc blue (easier on the eyes).
+const BG: Color = Color::Black;
+
+/// Top bar and keys pushed into a session right before attaching, so sessions
+/// started before ~/.screenrc was set up (or outside mcscreen) get them too.
+/// Keep in sync with install-screenrc.sh.
+const SESSION_SETUP: [&str; 6] = [
+    "hardstatus alwaysfirstline",
+    "hardstatus string '%{= ck} mcscreen %{= kc} %S %{= kw}%-w%{= ck} %n %t %{= kw}%+w %=%{= kc}F2 New  F3 Prev  F4 Next  %{= ck} F12 Back '",
+    "bindkey -k k2 screen",
+    "bindkey -k k3 prev",
+    "bindkey -k k4 next",
+    "bindkey -k F2 detach",
+];
+
+const HELP: &str = "\
+mcscreen - Midnight Commander-style manager for GNU screen sessions
+
+USAGE:
+    mcscreen [--help | --version]
+
+KEYS:
+    Up/Down, j/k   Select session          Home/End   First / last
+    Enter, F3      Attach to the selected session
+    F7             New session (prompts for a name) and attach
+    F4             Rename the selected session
+    F8             Kill the selected session (asks y/n)
+    F2, r          Refresh the list and preview now
+    F10, q         Quit
+
+INSIDE A SESSION (configured in ~/.screenrc):
+    F2  new tab    F3  previous tab    F4  next tab    F12  detach -> mcscreen
+";
+
+// ───────────────────────────── screen plumbing ─────────────────────────────
+
+#[derive(Clone, Debug, PartialEq)]
+struct Session {
+    /// Full identifier as screen prints it: "<pid>.<name>".
+    id: String,
+    pid: String,
+    name: String,
+    created: String,
+    status: String,
+}
+
+fn strip_parens(s: &str) -> &str {
+    s.trim().trim_start_matches('(').trim_end_matches(')')
+}
+
+/// Parse the output of `screen -ls`. Session lines start with a tab:
+/// "\t10208.work\t(11/16/2026 07:57:43 PM)\t(Detached)"
+fn parse_sessions(out: &str) -> Vec<Session> {
+    let mut sessions = Vec::new();
+    for line in out.lines() {
+        if !line.starts_with('\t') {
+            continue;
+        }
+        let fields: Vec<&str> = line
+            .split('\t')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let Some(id) = fields.first() else { continue };
+        let Some((pid, name)) = id.split_once('.') else {
+            continue;
+        };
+        if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let status = if fields.len() > 1 {
+            strip_parens(fields[fields.len() - 1]).to_string()
+        } else {
+            "Unknown".to_string()
+        };
+        let created = if fields.len() > 2 {
+            strip_parens(fields[1]).to_string()
+        } else {
+            String::new()
+        };
+        sessions.push(Session {
+            id: id.to_string(),
+            pid: pid.to_string(),
+            name: name.to_string(),
+            created,
+            status,
+        });
+    }
+    sessions
+}
+
+fn list_sessions() -> Result<Vec<Session>, String> {
+    // `screen -ls` exits non-zero in several normal situations, so only the
+    // output matters.
+    let out = Command::new("screen")
+        .arg("-ls")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run screen: {e}"))?;
+    let mut list = parse_sessions(&String::from_utf8_lossy(&out.stdout));
+    // screen lists sockets in directory order, which shuffles; keep it stable.
+    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.pid.cmp(&b.pid)));
+    Ok(list)
+}
+
+/// Send a command to a running session (`screen -S <id> -X <args...>`).
+fn screen_x(id: &str, args: &[&str]) -> Result<(), String> {
+    let out = Command::new("screen")
+        .args(["-S", id, "-X"])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run screen: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let text = if !msg.is_empty() { msg } else { err };
+        Err(if text.is_empty() {
+            format!("screen exited with {}", out.status)
+        } else {
+            text
+        })
+    }
+}
+
+fn valid_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("Name must not be empty");
+    }
+    if name.starts_with('-') {
+        return Err("Name must not start with '-'");
+    }
+    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Name must not contain whitespace");
+    }
+    Ok(())
+}
+
+// ───────────────────────────── terminal handling ─────────────────────────────
+
+fn init_terminal() -> io::Result<Term> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, cursor::Hide)?;
+    Terminal::new(CrosstermBackend::new(stdout))
+}
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
+}
+
+/// Leave the TUI, run `cmd` with the real terminal, then come back.
+fn run_foreground(term: &mut Term, cmd: &mut Command) -> io::Result<io::Result<ExitStatus>> {
+    disable_raw_mode()?;
+    execute!(term.backend_mut(), LeaveAlternateScreen, cursor::Show)?;
+    let status = cmd.status();
+    enable_raw_mode()?;
+    execute!(term.backend_mut(), EnterAlternateScreen, cursor::Hide)?;
+    term.clear()?;
+    // Drop anything typed while the child was shutting down.
+    while event::poll(Duration::from_millis(0))? {
+        let _ = event::read()?;
+    }
+    Ok(status)
+}
+
+// ───────────────────────────── application state ─────────────────────────────
+
+enum InputKind {
+    New,
+    Rename(Session),
+}
+
+enum Mode {
+    Normal,
+    Input { kind: InputKind, buf: String },
+    ConfirmKill(Session),
+}
+
+struct App {
+    sessions: Vec<Session>,
+    table: TableState,
+    preview: Vec<String>,
+    preview_note: Option<String>,
+    preview_dirty: bool,
+    mode: Mode,
+    /// (text, is_error)
+    message: Option<(String, bool)>,
+    last_refresh: Instant,
+    own_sty: Option<String>,
+}
+
+/// Private (0700) scratch directory for one hardcopy; removed right after use
+/// so nothing is left behind even if mcscreen is killed later.
+fn make_tmp_dir() -> Option<PathBuf> {
+    let base = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(env::temp_dir);
+    let dir = base.join(format!("mcscreen-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    // `create` fails if the path already exists, so we never adopt a
+    // directory somebody else prepared.
+    fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+    Some(dir)
+}
+
+impl App {
+    fn new() -> Self {
+        let mut app = App {
+            sessions: Vec::new(),
+            table: TableState::default(),
+            preview: Vec::new(),
+            preview_note: None,
+            preview_dirty: true,
+            mode: Mode::Normal,
+            message: None,
+            last_refresh: Instant::now(),
+            own_sty: env::var("STY").ok().filter(|s| !s.is_empty()),
+        };
+        app.refresh_list();
+        app
+    }
+
+    fn selected(&self) -> Option<&Session> {
+        self.table.selected().and_then(|i| self.sessions.get(i))
+    }
+
+    fn info(&mut self, msg: impl Into<String>) {
+        self.message = Some((msg.into(), false));
+    }
+
+    fn error(&mut self, msg: impl Into<String>) {
+        self.message = Some((msg.into(), true));
+    }
+
+    /// Reload the session list, keeping the selection on the same PID.
+    fn refresh_list(&mut self) {
+        let prev_pid = self.selected().map(|s| s.pid.clone());
+        let prev_idx = self.table.selected().unwrap_or(0);
+        match list_sessions() {
+            Ok(list) => self.sessions = list,
+            Err(e) => {
+                self.sessions.clear();
+                self.error(e);
+            }
+        }
+        let idx = if self.sessions.is_empty() {
+            None
+        } else {
+            Some(
+                prev_pid
+                    .and_then(|pid| self.sessions.iter().position(|s| s.pid == pid))
+                    .unwrap_or_else(|| prev_idx.min(self.sessions.len() - 1)),
+            )
+        };
+        self.table.select(idx);
+        self.last_refresh = Instant::now();
+    }
+
+    fn refresh_all(&mut self) {
+        self.refresh_list();
+        self.update_preview();
+    }
+
+    /// Periodic refresh. An attached session flashes a "Screen image written"
+    /// notice on its display for each hardcopy, so those are only previewed on
+    /// selection or manual refresh, never on the timer.
+    fn tick(&mut self) {
+        self.refresh_list();
+        let detached = self
+            .selected()
+            .map(|s| !s.status.contains("Attached"))
+            .unwrap_or(true);
+        if detached {
+            self.update_preview();
+        }
+    }
+
+    fn select_index(&mut self, idx: usize) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let idx = idx.min(self.sessions.len() - 1);
+        if self.table.selected() != Some(idx) {
+            self.table.select(Some(idx));
+            self.preview.clear();
+            self.preview_note = Some("loading...".into());
+            self.preview_dirty = true;
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let cur = self.table.selected().unwrap_or(0) as isize;
+        self.select_index((cur + delta).max(0) as usize);
+    }
+
+    /// Ask the selected session for a hardcopy of its current window and keep
+    /// the last non-empty lines. Nothing is typed into the session.
+    fn update_preview(&mut self) {
+        self.preview_dirty = false;
+        self.preview.clear();
+        self.preview_note = None;
+        let Some(sess) = self.selected().cloned() else {
+            return;
+        };
+        if sess.status.contains("Dead") {
+            self.preview_note = Some("session is dead (run `screen -wipe`)".into());
+            return;
+        }
+        if self.own_sty.as_deref() == Some(sess.id.as_str()) {
+            self.preview_note = Some("(this is the session mcscreen is running in)".into());
+            return;
+        }
+        let Some(dir) = make_tmp_dir() else {
+            self.preview_note = Some("preview unavailable (no private temp dir)".into());
+            return;
+        };
+        let bytes = Self::hardcopy(&sess, &dir);
+        let _ = fs::remove_dir_all(&dir);
+        let bytes = match bytes {
+            Ok(b) => b,
+            Err(note) => {
+                self.preview_note = Some(note);
+                return;
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<String> = text
+            .lines()
+            .map(|l| {
+                l.trim_end()
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect::<String>()
+            })
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        let start = lines.len().saturating_sub(PREVIEW_LINES);
+        self.preview = lines[start..].to_vec();
+        if self.preview.is_empty() {
+            self.preview_note = Some("(window is empty)".into());
+        }
+    }
+
+    fn hardcopy(sess: &Session, dir: &std::path::Path) -> Result<Vec<u8>, String> {
+        let file = dir.join(format!("preview-{}.txt", sess.pid));
+        let path = file.to_string_lossy().into_owned();
+        screen_x(&sess.id, &["hardcopy", &path]).map_err(|e| format!("preview unavailable: {e}"))?;
+        // The session writes the file asynchronously; give it a moment.
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while !file.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
+        if !file.exists() {
+            return Err("no preview (session did not answer)".into());
+        }
+        thread::sleep(Duration::from_millis(15));
+        Ok(fs::read(&file).unwrap_or_default())
+    }
+
+    // ───────────── actions ─────────────
+
+    fn attach(&mut self, term: &mut Term) -> io::Result<()> {
+        let Some(sess) = self.selected().cloned() else {
+            self.error("No session selected");
+            return Ok(());
+        };
+        if self.own_sty.as_deref() == Some(sess.id.as_str()) {
+            self.error("mcscreen is running inside that session - cannot attach to itself");
+            return Ok(());
+        }
+        // -x attaches whether or not the session is already attached elsewhere.
+        // Push the top bar and keys into the session once it has a display.
+        // (Sending `hardstatus alwaysfirstline` to a session with no display
+        // makes screen drop the window's visible text, so wait for "Attached".)
+        let id = sess.id.clone();
+        thread::spawn(move || {
+            for _ in 0..30 {
+                thread::sleep(Duration::from_millis(100));
+                let Ok(list) = list_sessions() else { continue };
+                match list.iter().find(|s| s.id == id) {
+                    Some(s) if s.status.contains("Attached") => {
+                        let mut setup = vec!["eval"];
+                        setup.extend(SESSION_SETUP);
+                        let _ = screen_x(&id, &setup);
+                        return;
+                    }
+                    Some(_) => {}
+                    None => return,
+                }
+            }
+        });
+        match run_foreground(term, Command::new("screen").args(["-x", &sess.id]))? {
+            Ok(st) if st.success() => self.info(format!("Returned from {}", sess.id)),
+            Ok(st) => self.error(format!("screen -x {} exited with {}", sess.id, st)),
+            Err(e) => self.error(format!("cannot run screen: {e}")),
+        }
+        self.refresh_all();
+        Ok(())
+    }
+
+    fn create(&mut self, name: &str, term: &mut Term) -> io::Result<()> {
+        // Without STY removed, `screen -S` inside a session would only open a
+        // new window in that session instead of a new session.
+        match run_foreground(
+            term,
+            Command::new("screen").args(["-S", name]).env_remove("STY"),
+        )? {
+            Ok(st) if st.success() => self.info(format!("Returned from new session '{name}'")),
+            Ok(st) => self.error(format!("screen -S {name} exited with {st}")),
+            Err(e) => self.error(format!("cannot run screen: {e}")),
+        }
+        self.refresh_list();
+        if let Some(i) = self.sessions.iter().rposition(|s| s.name == name) {
+            self.table.select(Some(i));
+        }
+        self.update_preview();
+        Ok(())
+    }
+
+    fn rename(&mut self, sess: &Session, new_name: &str) {
+        match screen_x(&sess.id, &["sessionname", new_name]) {
+            Ok(()) => self.info(format!("Renamed {} -> {}.{}", sess.id, sess.pid, new_name)),
+            Err(e) => self.error(format!("Rename failed: {e}")),
+        }
+        // The socket is renamed asynchronously.
+        thread::sleep(Duration::from_millis(150));
+        self.refresh_all();
+    }
+
+    fn kill(&mut self, sess: &Session) {
+        match screen_x(&sess.id, &["quit"]) {
+            Ok(()) => self.info(format!("Killed {}", sess.id)),
+            Err(e) => self.error(format!("Kill failed: {e}")),
+        }
+        thread::sleep(Duration::from_millis(150));
+        self.refresh_all();
+    }
+
+    // ───────────── input ─────────────
+
+    /// Returns Ok(true) when the application should quit.
+    fn on_key(&mut self, key: KeyEvent, term: &mut Term) -> io::Result<bool> {
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Normal => self.on_key_normal(key, term),
+            Mode::Input { kind, mut buf } => {
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Enter => {
+                        let name = buf.trim().to_string();
+                        if let Err(e) = valid_name(&name) {
+                            self.error(e);
+                            self.mode = Mode::Input { kind, buf };
+                        } else {
+                            self.message = None;
+                            match kind {
+                                InputKind::New => self.create(&name, term)?,
+                                InputKind::Rename(sess) => self.rename(&sess, &name),
+                            }
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        buf.pop();
+                        self.mode = Mode::Input { kind, buf };
+                    }
+                    KeyCode::Char(c)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        if !c.is_whitespace() && buf.chars().count() < MAX_NAME_LEN {
+                            buf.push(c);
+                        }
+                        self.mode = Mode::Input { kind, buf };
+                    }
+                    _ => self.mode = Mode::Input { kind, buf },
+                }
+                Ok(false)
+            }
+            Mode::ConfirmKill(sess) => {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => self.kill(&sess),
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        self.info("Kill cancelled")
+                    }
+                    _ => self.mode = Mode::ConfirmKill(sess),
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    fn on_key_normal(&mut self, key: KeyEvent, term: &mut Term) -> io::Result<bool> {
+        self.message = None;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::F(10) | KeyCode::Char('q') => return Ok(true),
+            KeyCode::Char('c') if ctrl => return Ok(true),
+            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
+            KeyCode::PageUp => self.move_selection(-10),
+            KeyCode::PageDown => self.move_selection(10),
+            KeyCode::Home => self.select_index(0),
+            KeyCode::End => self.select_index(usize::MAX),
+            KeyCode::F(2) | KeyCode::Char('r') => {
+                self.refresh_all();
+                self.info("Refreshed");
+            }
+            KeyCode::Enter | KeyCode::F(3) => self.attach(term)?,
+            KeyCode::F(7) => {
+                self.mode = Mode::Input {
+                    kind: InputKind::New,
+                    buf: String::new(),
+                }
+            }
+            KeyCode::F(4) => match self.selected().cloned() {
+                Some(sess) => {
+                    self.mode = Mode::Input {
+                        buf: sess.name.clone(),
+                        kind: InputKind::Rename(sess),
+                    }
+                }
+                None => self.error("No session selected"),
+            },
+            KeyCode::F(8) => match self.selected().cloned() {
+                Some(sess) => self.mode = Mode::ConfirmKill(sess),
+                None => self.error("No session selected"),
+            },
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    // ───────────── drawing ─────────────
+
+    fn draw(&mut self, f: &mut Frame) {
+        let area = f.area();
+        f.render_widget(Block::new().style(panel_style()), area);
+
+        let [main, status, fkeys] = Layout::vertical([
+            Constraint::Min(3),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        let [left, right] =
+            Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
+                .areas(main);
+
+        self.draw_sessions(f, left);
+        self.draw_details(f, right);
+        self.draw_status(f, status);
+        draw_fkeys(f, fkeys);
+
+        match &self.mode {
+            Mode::Normal => {}
+            Mode::Input { kind, buf } => draw_input(f, area, kind, buf),
+            Mode::ConfirmKill(sess) => draw_confirm(f, area, sess),
+        }
+    }
+
+    fn draw_sessions(&mut self, f: &mut Frame, area: Rect) {
+        let rows: Vec<Row> = self
+            .sessions
+            .iter()
+            .map(|s| {
+                Row::new(vec![
+                    Cell::from(s.pid.clone()),
+                    Cell::from(s.name.clone()),
+                    Cell::from(s.status.clone()).style(status_style(&s.status)),
+                ])
+            })
+            .collect();
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(8),
+                Constraint::Min(8),
+                Constraint::Length(10),
+            ],
+        )
+        .header(
+            Row::new(vec!["ID/PID", "Name", "Status"]).style(
+                Style::new()
+                    .fg(Color::Yellow)
+                    .bg(BG)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        )
+        .block(panel_block(" Sessions "))
+        .style(panel_style())
+        .row_highlight_style(Style::new().fg(Color::Black).bg(Color::Cyan));
+        f.render_stateful_widget(table, area, &mut self.table);
+
+        if self.sessions.is_empty() {
+            let inner = area.inner(ratatui::layout::Margin::new(2, 2));
+            f.render_widget(
+                Paragraph::new("No screen sessions. Press F7 to create one.")
+                    .style(panel_style()),
+                inner,
+            );
+        }
+    }
+
+    fn draw_details(&self, f: &mut Frame, area: Rect) {
+        let block = panel_block(" Session Details & Live Preview ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
+        let [meta, preview, hints] = Layout::vertical([
+            Constraint::Length(5),
+            Constraint::Min(2),
+            Constraint::Length(2),
+        ])
+        .areas(inner);
+
+        let label = Style::new().fg(Color::Yellow).bg(BG);
+        let field = |name: &'static str, value: String| {
+            Line::from(vec![
+                Span::styled(format!(" {name:<9}"), label),
+                Span::raw(value),
+            ])
+        };
+        let meta_lines = match self.selected() {
+            Some(s) => vec![
+                field("Session", s.id.clone()),
+                field("Name", s.name.clone()),
+                field("PID", s.pid.clone()),
+                Line::from(vec![
+                    Span::styled(format!(" {:<9}", "Status"), label),
+                    Span::styled(s.status.clone(), status_style(&s.status)),
+                ]),
+                field("Created", s.created.clone()),
+            ],
+            None => vec![Line::from(" No session selected")],
+        };
+        f.render_widget(Paragraph::new(meta_lines).style(panel_style()), meta);
+
+        let pblock = Block::new()
+            .borders(Borders::TOP)
+            .border_style(border_style())
+            .title(Span::styled(
+                format!(" Live Preview (last {PREVIEW_LINES} lines) "),
+                border_style(),
+            ))
+            .style(panel_style());
+        let parea = pblock.inner(preview);
+        f.render_widget(pblock, preview);
+        let lines: Vec<Line> = if let Some(note) = &self.preview_note {
+            vec![Line::styled(
+                format!(" {note}"),
+                Style::new().fg(Color::Gray).bg(BG),
+            )]
+        } else {
+            let skip = self.preview.len().saturating_sub(parea.height as usize);
+            self.preview[skip..]
+                .iter()
+                .map(|l| Line::from(format!(" {l}")))
+                .collect()
+        };
+        f.render_widget(
+            Paragraph::new(lines).style(Style::new().fg(Color::White).bg(BG)),
+            parea,
+        );
+
+        let hint = Style::new().fg(Color::Cyan).bg(BG);
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::styled(" Enter/F3 open  F7 new  F4 rename  F8 kill  r refresh", hint),
+                Line::styled(" In session: F2 tab  F3/F4 prev/next  F12 detach", hint),
+            ])
+            .style(panel_style()),
+            hints,
+        );
+    }
+
+    fn draw_status(&self, f: &mut Frame, area: Rect) {
+        let (text, style) = match &self.message {
+            Some((msg, true)) => (
+                format!(" {msg}"),
+                Style::new()
+                    .fg(Color::White)
+                    .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Some((msg, false)) => (
+                format!(" {msg}"),
+                Style::new().fg(Color::Black).bg(Color::Gray),
+            ),
+            None => {
+                let n = self.sessions.len();
+                let attached = self
+                    .sessions
+                    .iter()
+                    .filter(|s| s.status.contains("Attached"))
+                    .count();
+                let sel = self
+                    .selected()
+                    .map(|s| format!("{} ({})", s.id, s.status))
+                    .unwrap_or_else(|| "none".into());
+                (
+                    format!(
+                        " {n} session{} ({attached} attached) | Selected: {sel} | \
+                         Up/Down select  Enter open  F12 detaches back here",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                    Style::new().fg(Color::Black).bg(Color::Gray),
+                )
+            }
+        };
+        f.render_widget(Paragraph::new(text).style(style), area);
+    }
+}
+
+// ───────────────────────────── drawing helpers ─────────────────────────────
+
+fn panel_style() -> Style {
+    Style::new().fg(Color::Gray).bg(BG)
+}
+
+fn border_style() -> Style {
+    Style::new().fg(Color::Cyan).bg(BG)
+}
+
+fn panel_block(title: &str) -> Block<'_> {
+    Block::bordered()
+        .border_type(BorderType::Double)
+        .border_style(border_style())
+        .title(Span::styled(
+            title,
+            Style::new()
+                .fg(Color::White)
+                .bg(BG)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .style(panel_style())
+}
+
+fn status_style(status: &str) -> Style {
+    let fg = if status.contains("Attached") {
+        Color::LightGreen
+    } else if status.contains("Dead") {
+        Color::LightRed
+    } else {
+        Color::Gray
+    };
+    Style::new().fg(fg)
+}
+
+fn draw_fkeys(f: &mut Frame, area: Rect) {
+    const KEYS: [(&str, &str); 6] = [
+        ("2", "Refresh"),
+        ("3", "Open"),
+        ("4", "Rename"),
+        ("7", "New"),
+        ("8", "Kill"),
+        ("10", "Quit"),
+    ];
+    let cell = (area.width as usize / KEYS.len()).max(4);
+    let num = Style::new().fg(Color::White).bg(Color::Black);
+    let lab = Style::new().fg(Color::Black).bg(Color::Cyan);
+    let mut spans = Vec::new();
+    for (n, l) in KEYS {
+        let n = format!("{n:>2}");
+        let width = cell.saturating_sub(n.len());
+        spans.push(Span::styled(n, num));
+        spans.push(Span::styled(format!("{l:<width$.width$}"), lab));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)).style(lab), area);
+}
+
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width);
+    let h = h.min(area.height);
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
+}
+
+fn draw_input(f: &mut Frame, area: Rect, kind: &InputKind, buf: &str) {
+    let (title, prompt) = match kind {
+        InputKind::New => (" New session ".to_string(), "Session name:".to_string()),
+        InputKind::Rename(s) => (" Rename session ".to_string(), format!("New name for {}:", s.id)),
+    };
+    let dialog = Style::new().fg(Color::Black).bg(Color::Gray);
+    let rect = centered(area, 56, 7);
+    f.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_type(BorderType::Double)
+        .title(title)
+        .title_alignment(Alignment::Center)
+        .style(dialog);
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    if inner.height < 5 || inner.width < 6 {
+        return;
+    }
+    let field_w = inner.width.saturating_sub(2) as usize;
+    // Show the tail of the buffer when it is longer than the field.
+    let count = buf.chars().count();
+    let visible: String = buf
+        .chars()
+        .skip(count.saturating_sub(field_w.saturating_sub(1)))
+        .collect();
+    let shown = visible.chars().count();
+    let lines = vec![
+        Line::from(format!(" {prompt}")),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                format!("{visible:<field_w$}"),
+                Style::new().fg(Color::Black).bg(Color::Cyan),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(" Enter = OK    Esc = Cancel"),
+    ];
+    f.render_widget(Paragraph::new(lines).style(dialog), inner);
+    f.set_cursor_position((inner.x + 1 + shown as u16, inner.y + 2));
+}
+
+fn draw_confirm(f: &mut Frame, area: Rect, sess: &Session) {
+    let style = Style::new()
+        .fg(Color::White)
+        .bg(Color::Red)
+        .add_modifier(Modifier::BOLD);
+    let rect = centered(area, 56, 7);
+    f.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_type(BorderType::Double)
+        .title(" Kill session ")
+        .title_alignment(Alignment::Center)
+        .style(style);
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let lines = vec![
+        Line::from(""),
+        Line::from(format!("Kill session {} ({})?", sess.id, sess.status)),
+        Line::from("All of its windows and programs will be terminated."),
+        Line::from(""),
+        Line::from("[ y = Yes ]    [ n = No ]"),
+    ];
+    f.render_widget(
+        Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .style(style),
+        inner,
+    );
+}
+
+// ───────────────────────────── main ─────────────────────────────
+
+fn run(term: &mut Term, app: &mut App) -> io::Result<()> {
+    loop {
+        term.draw(|f| app.draw(f))?;
+        // A short timeout while a preview is pending keeps arrow-key
+        // navigation snappy and loads the preview as soon as the keys rest.
+        let timeout = if app.preview_dirty {
+            Duration::from_millis(40)
+        } else {
+            Duration::from_millis(250)
+        };
+        if event::poll(timeout)? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Press && app.on_key(key, term)? {
+                    return Ok(());
+                }
+            }
+        } else if app.preview_dirty {
+            app.update_preview();
+        } else if matches!(app.mode, Mode::Normal) && app.last_refresh.elapsed() >= AUTO_REFRESH {
+            app.tick();
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None => {}
+        Some("-h") | Some("--help") => {
+            print!("{HELP}");
+            return;
+        }
+        Some("-V") | Some("--version") => {
+            println!("mcscreen {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some(other) => {
+            eprintln!("mcscreen: unknown argument '{other}'\n\n{HELP}");
+            std::process::exit(2);
+        }
+    }
+
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        hook(info);
+    }));
+
+    let result = (|| -> io::Result<()> {
+        let mut term = init_terminal()?;
+        let mut app = App::new();
+        run(&mut term, &mut app)
+    })();
+    restore_terminal();
+    if let Err(e) = result {
+        eprintln!("mcscreen: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_screen_ls() {
+        let out = "There are screens on:\n\
+                   \t2047391.screen\t(11/27/2026 09:02:08 PM)\t(Attached)\n\
+                   \t10208.work\t(11/16/2026 07:57:43 PM)\t(Detached)\n\
+                   \t777.my.dotted\t(Detached)\n\
+                   4 Sockets in /run/screen/S-user.\n";
+        let s = parse_sessions(out);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0].id, "2047391.screen");
+        assert_eq!(s[0].pid, "2047391");
+        assert_eq!(s[0].name, "screen");
+        assert_eq!(s[0].status, "Attached");
+        assert_eq!(s[0].created, "11/27/2026 09:02:08 PM");
+        assert_eq!(s[1].status, "Detached");
+        assert_eq!(s[2].name, "my.dotted");
+        assert_eq!(s[2].created, "");
+    }
+
+    #[test]
+    fn parses_empty() {
+        assert!(parse_sessions("No Sockets found in /run/screen/S-x.\n").is_empty());
+    }
+
+    #[test]
+    fn validates_names() {
+        assert!(valid_name("work").is_ok());
+        assert!(valid_name("").is_err());
+        assert!(valid_name("-x").is_err());
+        assert!(valid_name("a b").is_err());
+    }
+}
