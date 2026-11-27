@@ -12,7 +12,10 @@ use std::{
 
 use crossterm::{
     cursor,
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -59,6 +62,9 @@ KEYS:
     F8             Kill the selected session (asks y/n)
     F2, r          Refresh the list and preview now
     F10, q         Quit
+    Mouse/touch    Tap a session to select it, tap it again to open it;
+                   tap the buttons in the bottom bar and in dialogs;
+                   the wheel scrolls the list
 
 INSIDE A SESSION (configured in ~/.screenrc):
     F2  new tab    F3  previous tab    F4  next tab    F12  detach -> mcscreen
@@ -175,22 +181,37 @@ fn valid_name(name: &str) -> Result<(), &'static str> {
 fn init_terminal() -> io::Result<Term> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, cursor::Hide)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture, cursor::Hide)?;
     Terminal::new(CrosstermBackend::new(stdout))
 }
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
+    let _ = execute!(
+        io::stdout(),
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        cursor::Show
+    );
 }
 
 /// Leave the TUI, run `cmd` with the real terminal, then come back.
 fn run_foreground(term: &mut Term, cmd: &mut Command) -> io::Result<io::Result<ExitStatus>> {
     disable_raw_mode()?;
-    execute!(term.backend_mut(), LeaveAlternateScreen, cursor::Show)?;
+    execute!(
+        term.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        cursor::Show
+    )?;
     let status = cmd.status();
     enable_raw_mode()?;
-    execute!(term.backend_mut(), EnterAlternateScreen, cursor::Hide)?;
+    execute!(
+        term.backend_mut(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        cursor::Hide
+    )?;
     term.clear()?;
     // Drop anything typed while the child was shutting down.
     while event::poll(Duration::from_millis(0))? {
@@ -222,6 +243,10 @@ struct App {
     /// (text, is_error)
     message: Option<(String, bool)>,
     last_refresh: Instant,
+    /// Layout of the last frame, for mapping mouse/touch positions.
+    screen: Rect,
+    rows_area: Rect,
+    fkeys_area: Rect,
     own_sty: Option<String>,
 }
 
@@ -251,6 +276,9 @@ impl App {
             mode: Mode::Normal,
             message: None,
             last_refresh: Instant::now(),
+            screen: Rect::default(),
+            rows_area: Rect::default(),
+            fkeys_area: Rect::default(),
             own_sty: env::var("STY").ok().filter(|s| !s.is_empty()),
         };
         app.refresh_list();
@@ -526,6 +554,62 @@ impl App {
         }
     }
 
+    /// Mouse and touch (a tap arrives as a left click). Returns Ok(true) to quit.
+    fn on_mouse(&mut self, ev: MouseEvent, term: &mut Term) -> io::Result<bool> {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let (col, row) = (ev.column, ev.row);
+        let click = matches!(ev.kind, MouseEventKind::Down(MouseButton::Left));
+        match self.mode {
+            Mode::Normal => match ev.kind {
+                MouseEventKind::ScrollUp => self.move_selection(-1),
+                MouseEventKind::ScrollDown => self.move_selection(1),
+                _ if !click => {}
+                _ if hit(self.fkeys_area, col, row) => {
+                    let i = (col - self.fkeys_area.x) as usize / fkey_cell_width(self.fkeys_area);
+                    if let Some(n) = KEYS.get(i).and_then(|(n, _)| n.parse::<u8>().ok()) {
+                        return self.on_key(key(KeyCode::F(n)), term);
+                    }
+                }
+                _ if hit(self.rows_area, col, row) => {
+                    let idx = self.table.offset() + (row - self.rows_area.y) as usize;
+                    if idx < self.sessions.len() {
+                        if self.table.selected() == Some(idx) {
+                            // Second tap on the selected session opens it.
+                            return self.on_key(key(KeyCode::Enter), term);
+                        }
+                        self.message = None;
+                        self.select_index(idx);
+                    }
+                }
+                _ => {}
+            },
+            // Dialogs: the bottom line holds two buttons (left = confirm,
+            // right = cancel); a tap outside the dialog cancels.
+            Mode::Input { .. } | Mode::ConfirmKill(_) if click => {
+                let dialog = centered(self.screen, 56, 7);
+                let confirm = matches!(self.mode, Mode::ConfirmKill(_));
+                let code = if !hit(dialog, col, row) {
+                    Some(KeyCode::Esc)
+                } else if row == dialog.y + 5 {
+                    let left = col < dialog.x + dialog.width / 2;
+                    Some(match (confirm, left) {
+                        (true, true) => KeyCode::Char('y'),
+                        (true, false) => KeyCode::Char('n'),
+                        (false, true) => KeyCode::Enter,
+                        (false, false) => KeyCode::Esc,
+                    })
+                } else {
+                    None
+                };
+                if let Some(code) = code {
+                    return self.on_key(key(code), term);
+                }
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
     fn on_key_normal(&mut self, key: KeyEvent, term: &mut Term) -> io::Result<bool> {
         self.message = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -571,6 +655,7 @@ impl App {
 
     fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
+        self.screen = area;
         f.render_widget(Block::new().style(panel_style()), area);
 
         let [main, status, fkeys] = Layout::vertical([
@@ -586,6 +671,7 @@ impl App {
         self.draw_sessions(f, left);
         self.draw_details(f, right);
         self.draw_status(f, status);
+        self.fkeys_area = fkeys;
         draw_fkeys(f, fkeys);
 
         match &self.mode {
@@ -627,6 +713,13 @@ impl App {
         .style(panel_style())
         .row_highlight_style(Style::new().fg(Color::Black).bg(Color::Cyan));
         f.render_stateful_widget(table, area, &mut self.table);
+        // Rows start below the top border and the header line.
+        self.rows_area = Rect::new(
+            area.x + 1,
+            area.y + 2,
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(3),
+        );
 
         if self.sessions.is_empty() {
             let inner = area.inner(ratatui::layout::Margin::new(2, 2));
@@ -783,16 +876,25 @@ fn status_style(status: &str) -> Style {
     Style::new().fg(fg)
 }
 
+const KEYS: [(&str, &str); 6] = [
+    ("2", "Refresh"),
+    ("3", "Open"),
+    ("4", "Rename"),
+    ("7", "New"),
+    ("8", "Kill"),
+    ("10", "Quit"),
+];
+
+fn fkey_cell_width(area: Rect) -> usize {
+    (area.width as usize / KEYS.len()).max(4)
+}
+
+fn hit(r: Rect, col: u16, row: u16) -> bool {
+    col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
+}
+
 fn draw_fkeys(f: &mut Frame, area: Rect) {
-    const KEYS: [(&str, &str); 6] = [
-        ("2", "Refresh"),
-        ("3", "Open"),
-        ("4", "Rename"),
-        ("7", "New"),
-        ("8", "Kill"),
-        ("10", "Quit"),
-    ];
-    let cell = (area.width as usize / KEYS.len()).max(4);
+    let cell = fkey_cell_width(area);
     let num = Style::new().fg(Color::White).bg(Color::Black);
     let lab = Style::new().fg(Color::Black).bg(Color::Cyan);
     let mut spans = Vec::new();
@@ -853,7 +955,7 @@ fn draw_input(f: &mut Frame, area: Rect, kind: &InputKind, buf: &str) {
             ),
         ]),
         Line::from(""),
-        Line::from(" Enter = OK    Esc = Cancel"),
+        Line::from(format!(" {:<26}{}", "[ Enter = OK ]", "[ Esc = Cancel ]")),
     ];
     f.render_widget(Paragraph::new(lines).style(dialog), inner);
     f.set_cursor_position((inner.x + 1 + shown as u16, inner.y + 2));
@@ -901,10 +1003,13 @@ fn run(term: &mut Term, app: &mut App) -> io::Result<()> {
             Duration::from_millis(250)
         };
         if event::poll(timeout)? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press && app.on_key(key, term)? {
-                    return Ok(());
-                }
+            let quit = match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => app.on_key(key, term)?,
+                Event::Mouse(ev) => app.on_mouse(ev, term)?,
+                _ => false,
+            };
+            if quit {
+                return Ok(());
             }
         } else if app.preview_dirty {
             app.update_preview();

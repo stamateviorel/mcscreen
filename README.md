@@ -21,6 +21,7 @@ written in Rust with `ratatui` and `crossterm`.
 | mcscreen | F8 | kill the selected session (asks `y`/`n`) |
 | mcscreen | F2, `r` | refresh now |
 | mcscreen | F10, `q` | quit (sessions keep running) |
+| mcscreen | mouse / touch | tap a session to select, tap again to open; tap the bottom-bar buttons and dialog buttons; wheel scrolls |
 | inside a session | F2 / F3 / F4 | new tab / previous tab / next tab |
 | inside a session | F12 | detach back to mcscreen |
 
@@ -57,7 +58,10 @@ Run the same command again any time to update.
    bar at the top shows the tabs.
 6. **F10** or `q` leaves mcscreen. Your sessions keep running in the
    background, even if you log out; start `mcscreen` again to return to them.
-7. To really end a session: select it and press **F8**, then `y`.
+7. Everything in mcscreen also works with the mouse or a touch screen: tap a
+   session to select it, tap it again to open it, tap the buttons in the
+   bottom bar. (To select text with the mouse, hold Shift while dragging.)
+8. To really end a session: select it and press **F8**, then `y`.
 
 ## Troubleshooting
 
