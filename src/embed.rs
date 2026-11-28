@@ -32,8 +32,18 @@ use crate::{accent, bar_safe, bg, config, list_sessions, screen_x, session_tabs,
 /// How an embedded session ended.
 pub struct Outcome {
     pub status: io::Result<ExitStatus>,
-    /// Session id to open next (a session name was clicked in the top bar).
-    pub hop: Option<String>,
+    /// What was clicked in the bars to leave the session, if anything.
+    pub hop: Option<Hop>,
+}
+
+/// Where a click in the bars leads.
+pub enum Hop {
+    /// Back to the menu.
+    Menu,
+    /// The previous (-1) or next (1) session.
+    Step(isize),
+    /// The session with this id.
+    Open(String),
 }
 
 // ───────────────────────────── hidden terminal ─────────────────────────────
@@ -542,7 +552,7 @@ pub fn run(term: &mut Term, cmd: &mut Command, target: String) -> io::Result<Out
     let mut pending: Vec<u8> = Vec::new();
     let mut hits: Vec<Hit> = Vec::new();
     let mut scroll: Option<usize> = None;
-    let mut hop: Option<String> = None;
+    let mut hop: Option<Hop> = None;
     let mut leaving: Option<Instant> = None;
     let mut dirty = true;
     let mut buf = vec![0u8; 65536];
@@ -618,20 +628,19 @@ pub fn run(term: &mut Term, cmd: &mut Command, target: String) -> io::Result<Out
                             .clone();
                         // Nothing to act on until the session is attached.
                         let Some(id) = current else { continue };
-                        let leave = |nav: &str| {
-                            let _ = screen_x(&id, &["setenv", "MCS_NAV", nav]);
+                        // mcscreen itself knows where the click leads, so the
+                        // session only has to let go.
+                        let mut leave = |to: Hop| {
+                            hop = Some(to);
                             let _ = screen_x(&id, &["detach"]);
                         };
                         let stays =
                             matches!(action, Action::NewTab | Action::PrevTab | Action::NextTab);
                         match action {
-                            Action::Menu => leave("none"),
-                            Action::PrevSession => leave("prev"),
-                            Action::NextSession => leave("next"),
-                            Action::Open(other) => {
-                                hop = Some(other);
-                                leave("none");
-                            }
+                            Action::Menu => leave(Hop::Menu),
+                            Action::PrevSession => leave(Hop::Step(-1)),
+                            Action::NextSession => leave(Hop::Step(1)),
+                            Action::Open(other) => leave(Hop::Open(other)),
                             Action::NewTab => drop(screen_x(&id, &["screen"])),
                             Action::PrevTab => drop(screen_x(&id, &["prev"])),
                             Action::NextTab => drop(screen_x(&id, &["next"])),

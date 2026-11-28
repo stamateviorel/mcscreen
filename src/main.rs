@@ -11,7 +11,7 @@ use std::{
     process::{Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -68,10 +68,7 @@ fn bar_safe(text: &str) -> String {
 /// them. Read from the process table rather than asked from screen, because
 /// `screen -Q windows` flashes a message on every terminal attached to it.
 fn session_tabs(pid: &str) -> Vec<String> {
-    Command::new("ps")
-        .args(["-o", "comm=", "--ppid", pid])
-        .stdin(Stdio::null())
-        .output()
+    output_within(Command::new("ps").args(["-o", "comm=", "--ppid", pid]), COMMAND_LIMIT)
         .ok()
         .filter(|o| o.status.success())
         .map(|o| {
@@ -169,17 +166,75 @@ fn spawn_bars(target: String) -> BarUpdater {
     BarUpdater(stop)
 }
 
-/// Ask a session to echo a string (`screen -S <id> -Q echo <what>`).
-/// None when the session is gone.
-fn screen_query(id: &str, what: &str) -> Option<String> {
-    let out = Command::new("screen")
-        .args(["-S", id, "-Q", "echo", what])
+/// Longest a helper command (`screen -ls`, `screen -X ...`, `ps`) may take.
+/// screen's clients can block on each other (several mcscreen menus listing
+/// sessions at once), and the menu must never freeze because of it.
+const COMMAND_LIMIT: Duration = Duration::from_secs(3);
+
+/// Run a helper command to the end, but kill it when it takes too long.
+fn output_within(cmd: &mut Command, limit: Duration) -> io::Result<std::process::Output> {
+    let child = cmd
         .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(result) => result,
+        Err(_) => {
+            // SAFETY: the child has not been reaped yet (the thread above is
+            // still waiting for it), so the pid is still ours.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            let _ = rx.recv();
+            Err(io::Error::new(io::ErrorKind::TimedOut, "command took too long"))
+        }
+    }
+}
+
+/// Directory screen keeps its sockets in, as printed by `screen -ls`.
+static SOCKET_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// A query that was killed leaves its reply socket behind; remove it so it
+/// does not show up as a dead session.
+fn remove_query_sockets(id: &str) {
+    let Some(dir) = SOCKET_DIR.lock().ok().and_then(|d| d.clone()) else { return };
+    let prefix = format!("{id}-query");
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Ask a session to echo a string (`screen -S <id> -Q echo <what>`).
+/// None when the session is gone or does not answer.
+///
+/// The answer can get lost when another program lists the sessions at the
+/// same moment (it then comes back empty, or not at all), so an empty answer
+/// is asked for again a few times.
+fn screen_query(id: &str, what: &str) -> Option<String> {
+    for _ in 0..6 {
+        match output_within(
+            Command::new("screen").args(["-S", id, "-Q", "echo", what]),
+            Duration::from_millis(1200),
+        ) {
+            Ok(out) if !out.status.success() => return None,
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => remove_query_sockets(id),
+            Err(_) => return None,
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    None
 }
 
 const HELP: &str = "\
@@ -349,15 +404,27 @@ fn parse_sessions(out: &str) -> Vec<Session> {
     sessions
 }
 
+/// The socket directory from the last line of `screen -ls`
+/// ("3 Sockets in /run/screen/S-user.").
+fn socket_dir(out: &str) -> Option<PathBuf> {
+    out.lines().rev().find_map(|l| {
+        let (_, dir) = l.split_once(" in /")?;
+        l.contains("Socket").then(|| PathBuf::from(format!("/{}", dir.trim().trim_end_matches('.'))))
+    })
+}
+
 fn list_sessions() -> Result<Vec<Session>, String> {
     // `screen -ls` exits non-zero in several normal situations, so only the
     // output matters.
-    let out = Command::new("screen")
-        .arg("-ls")
-        .stdin(Stdio::null())
-        .output()
+    let out = output_within(Command::new("screen").arg("-ls"), COMMAND_LIMIT)
         .map_err(|e| format!("cannot run screen: {e}"))?;
-    let mut list = parse_sessions(&String::from_utf8_lossy(&out.stdout));
+    let text = String::from_utf8_lossy(&out.stdout);
+    if let Some(dir) = socket_dir(&text) {
+        if let Ok(mut slot) = SOCKET_DIR.lock() {
+            *slot = Some(dir);
+        }
+    }
+    let mut list = parse_sessions(&text);
     // screen lists sockets in directory order, which shuffles; keep it stable.
     list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.pid.cmp(&b.pid)));
     Ok(list)
@@ -365,11 +432,7 @@ fn list_sessions() -> Result<Vec<Session>, String> {
 
 /// Send a command to a running session (`screen -S <id> -X <args...>`).
 fn screen_x(id: &str, args: &[&str]) -> Result<(), String> {
-    let out = Command::new("screen")
-        .args(["-S", id, "-X"])
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
+    let out = output_within(Command::new("screen").args(["-S", id, "-X"]).args(args), COMMAND_LIMIT)
         .map_err(|e| format!("cannot run screen: {e}"))?;
     if out.status.success() {
         Ok(())
@@ -449,7 +512,7 @@ fn open_session(
     term: &mut Term,
     cmd: &mut Command,
     target: &str,
-) -> io::Result<(io::Result<ExitStatus>, Option<String>)> {
+) -> io::Result<(io::Result<ExitStatus>, Option<embed::Hop>)> {
     if config().clickable_bars {
         let out = embed::run(term, cmd, target.to_string())?;
         Ok((out.status, out.hop))
@@ -724,13 +787,7 @@ impl App {
                 }
             }
             // A session name clicked in the top bar, or F3/F4.
-            let next = match hop {
-                Some(id) => {
-                    self.refresh_list();
-                    self.all.iter().find(|s| s.id == id).cloned()
-                }
-                None => self.neighbour_requested(&sess),
-            };
+            let next = self.next_session(&sess, hop);
             match next {
                 Some(next) => sess = next,
                 None => break,
@@ -744,6 +801,21 @@ impl App {
         Ok(())
     }
 
+    /// Which session to show after leaving `cur`, if any. `hop` is what was
+    /// clicked in the bars (clickable mode); without it the session is asked
+    /// whether F3/F4 was pressed.
+    fn next_session(&mut self, cur: &Session, hop: Option<embed::Hop>) -> Option<Session> {
+        match hop {
+            Some(embed::Hop::Menu) => None,
+            Some(embed::Hop::Step(step)) => self.neighbour(cur, step),
+            Some(embed::Hop::Open(id)) => {
+                self.refresh_list();
+                self.all.iter().find(|s| s.id == id).cloned()
+            }
+            None => self.neighbour_requested(cur),
+        }
+    }
+
     /// After leaving `cur`: did the user press F3/F4 (previous/next session)?
     /// Returns the session to hop to.
     fn neighbour_requested(&mut self, cur: &Session) -> Option<Session> {
@@ -754,6 +826,11 @@ impl App {
             _ => return None,
         };
         let _ = screen_x(&cur.id, &["setenv", "MCS_NAV", "none"]);
+        self.neighbour(cur, step)
+    }
+
+    /// The session `step` places after `cur` in the list (wrapping around).
+    fn neighbour(&mut self, cur: &Session, step: isize) -> Option<Session> {
         self.refresh_list();
         // The whole list, not just the filtered part shown in the menu.
         let ring: Vec<&Session> = self
@@ -794,11 +871,7 @@ impl App {
             self.table.select(Some(i));
             let sess = self.sessions[i].clone();
             if ok {
-                let next = match hop {
-                    Some(id) => self.all.iter().find(|s| s.id == id).cloned(),
-                    None => self.neighbour_requested(&sess),
-                };
-                if let Some(next) = next {
+                if let Some(next) = self.next_session(&sess, hop) {
                     return self.attach_chain(term, next);
                 }
             }
@@ -824,10 +897,7 @@ impl App {
             self.info("No dead sessions to remove");
             return;
         }
-        let _ = Command::new("screen")
-            .arg("-wipe")
-            .stdin(Stdio::null())
-            .output();
+        let _ = output_within(Command::new("screen").arg("-wipe"), COMMAND_LIMIT);
         self.refresh_all();
         self.info(format!("Removed {dead} dead session{}", if dead == 1 { "" } else { "s" }));
     }
@@ -1596,6 +1666,23 @@ mod tests {
         assert_eq!(s[1].status, "Detached");
         assert_eq!(s[2].name, "my.dotted");
         assert_eq!(s[2].created, "");
+    }
+
+    #[test]
+    fn finds_socket_dir() {
+        let out = "There is a screen on:\n\t1.a\t(Detached)\n1 Socket in /run/screen/S-me.\n";
+        assert_eq!(socket_dir(out), Some(PathBuf::from("/run/screen/S-me")));
+        assert_eq!(socket_dir("No Sockets found in /tmp/x y/s.\n"), Some(PathBuf::from("/tmp/x y/s")));
+        assert_eq!(socket_dir("nothing"), None);
+    }
+
+    #[test]
+    fn kills_commands_that_take_too_long() {
+        let t = Instant::now();
+        let r = output_within(Command::new("sleep").arg("5"), Duration::from_millis(200));
+        assert!(r.is_err() && t.elapsed() < Duration::from_secs(2));
+        let ok = output_within(Command::new("echo").arg("hi"), Duration::from_secs(2)).unwrap();
+        assert_eq!(ok.stdout, b"hi\n");
     }
 
     #[test]

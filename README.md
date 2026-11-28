@@ -140,6 +140,13 @@ All keys keep working as before. What to know before turning it on:
   `MCSCREEN_FROM_SOURCE=1 ./install.sh` (needs Rust from https://rustup.rs and
   a C compiler).
 
+## Testing
+
+`cargo test` runs the unit tests. `tests/functional.sh` (needs `tmux`) drives
+the real program with simulated keys and mouse clicks in a private scratch
+setup - both bar modes, switching sessions, full-screen programs, resizing,
+and several menus working at the same time.
+
 ## Uninstall
 
 ```sh
