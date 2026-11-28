@@ -153,6 +153,17 @@ In the page:
 
 - Tap a session to open it; `+` creates one; `⋮` has rename, kill, new tab,
   copy screen text, paste, text size and sign out.
+- **Scroll** back through the output with a finger (flick to keep it rolling)
+  or the mouse wheel; a round button jumps back to the newest line. In
+  programs that use the mouse themselves (mc, htop) the swipe scrolls inside
+  the program instead.
+- The page title shows the open session and the programs in its tabs, so
+  browser tabs are easy to tell apart.
+- **Pinch** with two fingers to make the text bigger or smaller.
+- **Hold a finger** on the terminal to open the menu (copy, paste, ...).
+- Bottom row: `⌨` shows or hides the phone's keyboard, `Fn` swaps the row to
+  F1-F12, Ins and Del. Keys repeat while held. Ctrl and Alt apply to the next
+  key you type.
 - Several sessions can stay open at once and switching is instant, or switch
   "Keep several sessions open" off to hold only one.
 - A session shown here is detached from wherever else it was open (same as in
@@ -183,8 +194,10 @@ run `mcscreen --web cert <that name or address>` and install the new one.
 - Needs `openssl` (to create the certificate) and systemd (for the service;
   without it: `mcscreen --web on --no-service`, then `mcscreen --web run`).
 
-Not supported in the page: scrolling back with a finger (use screen's copy
-mode, `Ctrl-a Esc`) and selecting text by touch (use "Copy screen text").
+Limits: the page remembers output from the moment a session is opened in it
+(older history is in screen's copy mode, `Ctrl-a Esc`), full-screen programs
+such as vim leave their redraws in that history, and text cannot be selected
+by touch (use "Copy screen text" from the menu).
 
 ## Troubleshooting
 

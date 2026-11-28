@@ -35,6 +35,7 @@
       <p id="empty-text">No session open.</p>
       <button id="empty-new" type="button">New session</button>
     </div>
+    <button id="bottom" type="button" hidden aria-label="Back to the newest output" title="Back to the newest output">&#8595;</button>
     <div id="overlay" hidden>
       <p id="overlay-text"></p>
       <button id="overlay-btn" type="button"></button>
@@ -42,21 +43,43 @@
   </main>
 
   <footer id="keys" aria-label="Keys">
-    <button type="button" data-seq="esc">Esc</button>
-    <button type="button" data-seq="tab">Tab</button>
-    <button type="button" data-mod="ctrl">Ctrl</button>
-    <button type="button" data-mod="alt">Alt</button>
-    <button type="button" data-seq="left" aria-label="Left">&#9664;</button>
-    <button type="button" data-seq="down" aria-label="Down">&#9660;</button>
-    <button type="button" data-seq="up" aria-label="Up">&#9650;</button>
-    <button type="button" data-seq="right" aria-label="Right">&#9654;</button>
-    <button type="button" data-seq="pgup">PgUp</button>
-    <button type="button" data-seq="pgdn">PgDn</button>
-    <button type="button" data-seq="home">Home</button>
-    <button type="button" data-seq="end">End</button>
-    <button type="button" data-tab="prev" class="tabkey">&lsaquo;Tab</button>
-    <button type="button" data-tab="next" class="tabkey">Tab&rsaquo;</button>
-    <button type="button" data-tab="new" class="tabkey">+Tab</button>
+    <div id="pinned">
+      <button type="button" id="kbd" title="Show or hide the keyboard" aria-label="Show or hide the keyboard">&#9000;</button>
+      <button type="button" id="fn" data-layer aria-pressed="false" title="Function keys">Fn</button>
+    </div>
+    <div class="layer" data-name="main">
+      <button type="button" data-seq="esc">Esc</button>
+      <button type="button" data-seq="tab">Tab</button>
+      <button type="button" data-mod="ctrl">Ctrl</button>
+      <button type="button" data-mod="alt">Alt</button>
+      <button type="button" data-seq="left" aria-label="Left">&#9664;</button>
+      <button type="button" data-seq="down" aria-label="Down">&#9660;</button>
+      <button type="button" data-seq="up" aria-label="Up">&#9650;</button>
+      <button type="button" data-seq="right" aria-label="Right">&#9654;</button>
+      <button type="button" data-seq="pgup">PgUp</button>
+      <button type="button" data-seq="pgdn">PgDn</button>
+      <button type="button" data-seq="home">Home</button>
+      <button type="button" data-seq="end">End</button>
+      <button type="button" data-tab="prev" class="tabkey">&lsaquo;Tab</button>
+      <button type="button" data-tab="next" class="tabkey">Tab&rsaquo;</button>
+      <button type="button" data-tab="new" class="tabkey">+Tab</button>
+    </div>
+    <div class="layer" data-name="fn" hidden>
+      <button type="button" data-seq="f1">F1</button>
+      <button type="button" data-seq="f2">F2</button>
+      <button type="button" data-seq="f3">F3</button>
+      <button type="button" data-seq="f4">F4</button>
+      <button type="button" data-seq="f5">F5</button>
+      <button type="button" data-seq="f6">F6</button>
+      <button type="button" data-seq="f7">F7</button>
+      <button type="button" data-seq="f8">F8</button>
+      <button type="button" data-seq="f9">F9</button>
+      <button type="button" data-seq="f10">F10</button>
+      <button type="button" data-seq="f11">F11</button>
+      <button type="button" data-seq="f12">F12</button>
+      <button type="button" data-seq="ins">Ins</button>
+      <button type="button" data-seq="del">Del</button>
+    </div>
   </footer>
 </div>
 

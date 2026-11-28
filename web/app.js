@@ -13,6 +13,8 @@ const state = {
   ctrl: false,
   alt: false,
   timer: null,
+  fullHeight: 0,         // tallest visible area seen (no on-screen keyboard)
+  fullWidth: 0,
 };
 
 // ───────────── server calls ─────────────
@@ -38,6 +40,7 @@ function showLogin() {
   clearInterval(state.timer);
   for (const id of [...state.open.keys()]) closeView(id);
   $('#app').hidden = true;
+  document.title = 'mcscreen';
   $('#login').hidden = false;
   $('#password').value = '';
   $('#password').focus();
@@ -101,6 +104,11 @@ function renderChips() {
   }
   const current = box.querySelector('.current');
   if (current) current.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  // Page title: the session on screen and the programs in its tabs.
+  const shown = state.sessions.find((s) => s.id === state.current);
+  document.title = shown
+    ? `${shown.name}${shown.tabs.length ? ` (${shown.tabs.join(', ')})` : ''} - mcscreen`
+    : 'mcscreen';
   $('#empty').hidden = state.current !== null;
   $('#empty-text').textContent = state.sessions.length
     ? 'Tap a session above to open it.'
@@ -156,14 +164,17 @@ function createView(id) {
     fontSize: state.font,
     fontFamily: 'ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace',
     cursorBlink: true,
-    scrollback: 0, // screen keeps the history (Ctrl-a Esc)
+    scrollback: 5000, // what scrolls off the top can be scrolled back to
     allowProposedApi: false,
     theme: { background: '#000000', foreground: '#d6dde3', cursor: '#2ec4c4' },
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
   term.open(el);
-  const view = { id, el, term, fit, ws: null, tries: 0, closing: false, blocked: null, retry: null };
+  const view = { id, el, term, fit, ws: null, tries: 0, closing: false, blocked: null, retry: null,
+    carry: new Uint8Array(0) };
+  term.onScroll(() => { if (id === state.current) showBottomButton(); });
+  term.onWriteParsed(() => { if (id === state.current) showBottomButton(); });
   term.onData((text) => typed(view, text));
   term.onBinary((text) => {
     const frame = new Uint8Array(text.length + 1);
@@ -171,12 +182,150 @@ function createView(id) {
     send(view, frame);
   });
   term.onResize(() => sendSize(view));
+  touchScroll(view);
   state.open.set(id, view);
   return view;
 }
 
+// Scroll with a finger: drag to move through the output, flick to keep it
+// rolling. When the program in the session uses the mouse itself (mc, htop,
+// vim with mouse on), the drag is passed to it as mouse-wheel steps instead.
+function touchScroll(view) {
+  const { el, term } = view;
+  let lastY = 0, lastT = 0, rest = 0, speed = 0, dragging = false, spin = 0, at = { col: 1, row: 1 };
+  const rowHeight = () => {
+    const screen = el.querySelector('.xterm-screen');
+    return Math.max(8, (screen ? screen.clientHeight : el.clientHeight) / term.rows);
+  };
+  const move = (px) => {
+    rest += px;
+    const lines = Math.trunc(rest / rowHeight());
+    if (!lines) return;
+    rest -= lines * rowHeight();
+    if (term.modes.mouseTrackingMode === 'none') {
+      term.scrollLines(-lines);
+    } else {
+      // Wheel up (64) when the finger moves down, wheel down (65) otherwise.
+      const step = `\x1b[<${lines > 0 ? 64 : 65};${at.col};${at.row}M`;
+      sendKeys(view, step.repeat(Math.min(10, Math.abs(lines))));
+    }
+  };
+  const opts = { capture: true, passive: false };
+  let pinch = null, press = 0, pressed = false;
+  const spread = (ev) => Math.hypot(
+    ev.touches[0].clientX - ev.touches[1].clientX, ev.touches[0].clientY - ev.touches[1].clientY);
+  el.addEventListener('touchstart', (ev) => {
+    cancelAnimationFrame(spin);
+    clearTimeout(press);
+    pressed = false;
+    if (ev.touches.length === 2) {
+      // Two fingers: pinch to change the text size.
+      pinch = { spread: spread(ev), font: state.font };
+      dragging = true; // the lifting fingers must not count as a tap
+      return;
+    }
+    if (ev.touches.length !== 1) return;
+    pinch = null;
+    // A finger held still opens the menu (copy, paste, ...).
+    press = setTimeout(() => {
+      if (dragging) return;
+      pressed = true;
+      if (navigator.vibrate) navigator.vibrate(15);
+      $('#more').click();
+    }, 550);
+    const t = ev.touches[0];
+    lastY = t.clientY; lastT = ev.timeStamp; rest = 0; speed = 0; dragging = false;
+    const box = el.getBoundingClientRect();
+    at = {
+      col: Math.max(1, Math.min(term.cols, Math.floor(((t.clientX - box.left) / box.width) * term.cols) + 1)),
+      row: Math.max(1, Math.min(term.rows, Math.floor((t.clientY - box.top) / rowHeight()) + 1)),
+    };
+  }, opts);
+  el.addEventListener('touchmove', (ev) => {
+    if (ev.touches.length === 2 && pinch) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const size = Math.round(pinch.font * (spread(ev) / pinch.spread));
+      if (size !== state.font) setFont(size);
+      return;
+    }
+    if (ev.touches.length !== 1 || pinch) return;
+    const y = ev.touches[0].clientY;
+    const dy = y - lastY;
+    if (!dragging && Math.abs(dy) < 6) return; // still a tap
+    dragging = true;
+    clearTimeout(press);
+    ev.preventDefault();   // no page scroll, and no click when the finger lifts
+    ev.stopPropagation();  // the terminal's own handling would scroll a second time
+    const dt = Math.max(1, ev.timeStamp - lastT);
+    speed = 0.6 * speed + 0.4 * (dy / dt);
+    lastY = y; lastT = ev.timeStamp;
+    move(dy);
+  }, opts);
+  el.addEventListener('touchcancel', () => { clearTimeout(press); pinch = null; }, opts);
+  el.addEventListener('touchend', (ev) => {
+    clearTimeout(press);
+    if (!dragging && !pressed) return; // a plain tap: the terminal takes the focus
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (pinch || pressed) {
+      if (ev.touches.length === 0) pinch = null;
+      return;
+    }
+    if (ev.timeStamp - lastT > 80) return; // the finger rested before lifting
+    let v = speed * 16; // pixels per frame
+    const roll = () => {
+      if (Math.abs(v) < 0.5) return;
+      move(v);
+      v *= 0.94;
+      spin = requestAnimationFrame(roll);
+    };
+    if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) roll();
+  }, opts);
+}
+
+// screen switches the terminal to its "alternate screen", which has no
+// history. Leaving those two switches out keeps the page's terminal on the
+// normal screen, so output that scrolls off the top can be scrolled back to.
+// (Programs inside the session are not affected: screen handles theirs itself.)
+const ALT = [0x1b, 0x5b, 0x3f, 0x31, 0x30, 0x34, 0x39]; // ESC [ ? 1 0 4 9, then h or l
+function keepHistory(view, chunk) {
+  let data = chunk;
+  if (view.carry.length) {
+    data = new Uint8Array(view.carry.length + chunk.length);
+    data.set(view.carry);
+    data.set(chunk, view.carry.length);
+    view.carry = new Uint8Array(0);
+  }
+  const out = new Uint8Array(data.length);
+  let n = 0;
+  for (let i = 0; i < data.length; i++) {
+    if (data[i] !== 0x1b) { out[n++] = data[i]; continue; }
+    let k = 0;
+    while (k < ALT.length && i + k < data.length && data[i + k] === ALT[k]) k++;
+    if (i + k === data.length && k <= ALT.length) {
+      // Possibly the start of the sequence, cut off by the end of this piece.
+      view.carry = data.slice(i);
+      break;
+    }
+    if (k === ALT.length && (data[i + k] === 0x68 || data[i + k] === 0x6c)) {
+      i += k; // skip the whole sequence
+      continue;
+    }
+    out[n++] = data[i];
+  }
+  return out.subarray(0, n);
+}
+
+function showBottomButton() {
+  const view = state.open.get(state.current);
+  const buf = view && view.term.buffer.active;
+  $('#bottom').hidden = !buf || buf.viewportY >= buf.baseY;
+}
+
 function connect(view) {
   clearTimeout(view.retry);
+  view.carry = new Uint8Array(0);
   view.blocked = null;
   view.exit = null;
   if (view.id === state.current) showOverlay(null);
@@ -195,7 +344,8 @@ function connect(view) {
     if (typeof ev.data === 'string') {
       try { view.exit = JSON.parse(ev.data); } catch (_) { /* ignore */ }
     } else {
-      view.term.write(new Uint8Array(ev.data));
+      const data = keepHistory(view, new Uint8Array(ev.data));
+      if (data.length) view.term.write(data);
     }
   };
   ws.onclose = () => {
@@ -248,6 +398,14 @@ function showOverlay(info) {
   $('#overlay-btn').textContent = info.button || '';
 }
 
+$('#bottom').addEventListener('click', () => {
+  const view = state.open.get(state.current);
+  if (view) {
+    view.term.scrollToBottom();
+    view.term.focus();
+  }
+});
+
 $('#overlay-btn').addEventListener('click', () => {
   const view = state.open.get(state.current);
   if (view) {
@@ -269,6 +427,7 @@ function closeView(id, gone) {
   if (state.current === id) {
     state.current = null;
     showOverlay(null);
+    $('#bottom').hidden = true;
     const next = [...state.open.keys()].pop();
     if (next) show(next);
   }
@@ -283,6 +442,7 @@ function show(id) {
   showOverlay(view.blocked);
   renderChips();
   layout();
+  showBottomButton();
   view.term.focus();
 }
 
@@ -304,6 +464,11 @@ function layout() {
   if (vv) {
     app.style.height = `${vv.height}px`;
     app.style.top = `${vv.offsetTop}px`;
+    if (vv.width !== state.fullWidth) { // rotated: measure again
+      state.fullWidth = vv.width;
+      state.fullHeight = 0;
+    }
+    state.fullHeight = Math.max(state.fullHeight, vv.height);
   }
   const view = state.open.get(state.current);
   if (view) {
@@ -339,6 +504,10 @@ function keySequence(name, term) {
     esc: '\x1b', tab: '\t',
     up: arrow('A'), down: arrow('B'), right: arrow('C'), left: arrow('D'),
     pgup: '\x1b[5~', pgdn: '\x1b[6~', home: '\x1b[1~', end: '\x1b[4~',
+    ins: '\x1b[2~', del: '\x1b[3~',
+    f1: '\x1bOP', f2: '\x1bOQ', f3: '\x1bOR', f4: '\x1bOS',
+    f5: '\x1b[15~', f6: '\x1b[17~', f7: '\x1b[18~', f8: '\x1b[19~',
+    f9: '\x1b[20~', f10: '\x1b[21~', f11: '\x1b[23~', f12: '\x1b[24~',
   }[name];
 }
 
@@ -348,18 +517,62 @@ $('#keys').addEventListener('pointerdown', (ev) => {
   const btn = ev.target.closest('button');
   if (!btn) return;
   ev.preventDefault();
+  if (btn.id === 'kbd') return; // handled on click
+  if ('layer' in btn.dataset) {
+    // Fn: swap the row between the usual keys and F1-F12.
+    const fn = document.querySelector('#keys .layer[data-name=fn]');
+    fn.hidden = !fn.hidden;
+    document.querySelector('#keys .layer[data-name=main]').hidden = !fn.hidden;
+    btn.classList.toggle('on', !fn.hidden);
+    btn.setAttribute('aria-pressed', String(!fn.hidden));
+    $('#keys').scrollLeft = 0;
+    return;
+  }
   const view = state.open.get(state.current);
   if (!view) return;
+  if (navigator.vibrate) navigator.vibrate(8);
   if (btn.dataset.mod) {
     setMod(btn.dataset.mod, !state[btn.dataset.mod]);
   } else if (btn.dataset.seq) {
-    typed(view, keySequence(btn.dataset.seq, view.term));
+    const press = () => typed(view, keySequence(btn.dataset.seq, view.term));
+    press();
+    // Held down, a key repeats like on a real keyboard.
+    stopRepeat();
+    repeat.wait = setTimeout(() => { repeat.every = setInterval(press, 70); }, 450);
   } else if (btn.dataset.tab) {
     tabAction(btn.dataset.tab);
   }
 });
+const repeat = { wait: 0, every: 0 };
+function stopRepeat() {
+  clearTimeout(repeat.wait);
+  clearInterval(repeat.every);
+}
+for (const name of ['pointerup', 'pointercancel', 'pointerleave', 'scroll']) {
+  $('#keys').addEventListener(name, stopRepeat, { capture: true });
+}
+window.addEventListener('blur', stopRepeat);
+// Is the phone's keyboard showing? (It makes the visible area much shorter.)
+function keyboardOpen() {
+  const vv = window.visualViewport;
+  return !!vv && vv.height < state.fullHeight - 120;
+}
+
+// The keyboard button: bring the on-screen keyboard up, or put it away.
+function toggleKeyboard() {
+  const view = state.open.get(state.current);
+  if (!view) return;
+  const input = view.term.textarea;
+  const focused = document.activeElement === input;
+  if (focused && keyboardOpen()) return input.blur();
+  // Focused but hidden (dismissed with the back button): focus it afresh.
+  if (focused) input.blur();
+  view.term.focus();
+}
+
 // Keyboard users reach the same buttons with Enter / Space.
 $('#keys').addEventListener('click', (ev) => {
+  if (ev.target.closest('#kbd')) return toggleKeyboard();
   if (ev.detail !== 0) return; // a real pointer click was handled above
   const btn = ev.target.closest('button');
   if (btn) btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));

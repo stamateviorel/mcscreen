@@ -111,6 +111,21 @@ pub(crate) fn write_all_fd(fd: RawFd, mut data: &[u8]) {
     }
 }
 
+/// Pass typed or pasted input on to screen. GNU screen loses a byte at each
+/// 4096-byte boundary when a large paste reaches it in one piece, so anything
+/// big goes in small pieces with a short breath in between (a 100 KB paste
+/// takes about a third of a second).
+pub(crate) fn write_paced(fd: RawFd, data: &[u8]) {
+    const PIECE: usize = 1024;
+    let mut pieces = data.chunks(PIECE).peekable();
+    while let Some(piece) = pieces.next() {
+        write_all_fd(fd, piece);
+        if pieces.peek().is_some() {
+            thread::sleep(Duration::from_millis(3));
+        }
+    }
+}
+
 // ───────────────────────────── input ─────────────────────────────
 
 /// A mouse report from the terminal (1-based position, xterm button code).
@@ -605,7 +620,7 @@ pub fn run(term: &mut Term, cmd: &mut Command, target: String) -> io::Result<Out
         };
         for input in inputs {
             match input {
-                Input::Bytes(b) => write_all_fd(fd, &b),
+                Input::Bytes(b) => write_paced(fd, &b),
                 Input::Mouse(m) => {
                     let (col, row) = (m.col.saturating_sub(1), m.row.saturating_sub(1));
                     if row == 0 || row > rows {

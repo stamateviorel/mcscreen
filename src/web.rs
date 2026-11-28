@@ -899,7 +899,7 @@ fn websocket(server: &Server, mut conn: Conn, req: Request, mut inbuf: Vec<u8>) 
                     message.extend_from_slice(&payload);
                     if fin && message_op == 2 {
                         match message.split_first() {
-                            Some((0, keys)) => embed::write_all_fd(pty, keys),
+                            Some((0, keys)) => embed::write_paced(pty, keys),
                             Some((1, [c1, c0, r1, r0])) => set_size(
                                 pty,
                                 u16::from_be_bytes([*c1, *c0]),

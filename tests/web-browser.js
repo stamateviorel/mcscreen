@@ -66,6 +66,7 @@ const current = (page) => page.evaluate(() => state.current);
   check('nothing is opened by itself when there are several', (await current(page)) === null && await page.locator('#empty').isVisible());
   await chip(page, 'aa').tap();
   check('tapping a session opens a terminal', await waitFor(async () => (await current(page) || '').endsWith('.aa')) && await waitFor(() => page.locator('.term .xterm').first().isVisible()));
+  check('page title names the session and its program', await waitFor(async () => (await page.title()) === 'aa (bash) - mcscreen'), await page.title());
   await sleep(800);
   await type(page, 'echo hi-$((40+2)); stty size');
   check('typing works and output shows', await waitText(page, 'hi-42'));
@@ -77,7 +78,7 @@ const current = (page) => page.evaluate(() => state.current);
   // ── layout ──
   const lay = await page.evaluate(() => {
     const r = (s) => document.querySelector(s).getBoundingClientRect();
-    const keys = [...document.querySelectorAll('#keys button')].map((b) => b.getBoundingClientRect());
+    const keys = [...document.querySelectorAll('#keys button')].map((b) => b.getBoundingClientRect()).filter((k) => k.width > 0);
     return { docW: document.documentElement.scrollWidth, winW: innerWidth, top: r('#top'), keys: r('#keys'),
       terms: r('#terms'), minKeyH: Math.min(...keys.map((k) => k.height)), minKeyW: Math.min(...keys.map((k) => k.width)),
       xterm: document.querySelector('.term:not([hidden]) .xterm-screen').getBoundingClientRect(), h: innerHeight };
@@ -85,7 +86,7 @@ const current = (page) => page.evaluate(() => state.current);
   check('page does not scroll sideways', lay.docW <= lay.winW, JSON.stringify(lay));
   check('bars sit at the very top and bottom', lay.top.top === 0 && Math.abs(lay.keys.bottom - lay.h) < 1, JSON.stringify(lay));
   check(`touch targets are big enough (${Math.round(lay.minKeyW)}x${Math.round(lay.minKeyH)})`, lay.minKeyH >= 40 && lay.minKeyW >= 44);
-  check('terminal fills the space between the bars', lay.xterm.width > lay.terms.width - 16 && lay.xterm.height > lay.terms.height - 24, JSON.stringify(lay));
+  check('terminal fills the space between the bars', lay.xterm.width > lay.terms.width - 24 && lay.xterm.height > lay.terms.height - 24, JSON.stringify(lay));
 
   // ── key bar ──
   await type(page, 'sleep 300');
@@ -103,9 +104,10 @@ const current = (page) => page.evaluate(() => state.current);
   await page.locator('#keys [data-seq=up]').tap();
   await page.keyboard.press('Enter');
   check('Up key recalls the last command', await waitFor(async () => ((await text(page)).match(/once-7/g) || []).length >= 2));
-  await page.keyboard.type('echo tab-comp; ls /etc/host');
+  await type(page, 'clear');
+  await page.keyboard.type('ls /etc/hostn');
   await page.locator('#keys [data-seq=tab]').tap();
-  check('Tab key completes', await waitText(page, '/etc/host'));
+  check('Tab key completes', await waitText(page, '/etc/hostname'));
   await page.locator('#keys [data-mod=ctrl]').tap(); await page.keyboard.type('u');
   await type(page, 'vim -u NONE webvim.txt');
   await waitText(page, 'webvim.txt');
@@ -114,13 +116,136 @@ const current = (page) => page.evaluate(() => state.current);
   await type(page, ':wq');
   check('Esc key works (vim saved the file)', await waitFor(() => { try { return execSync('cat webvim.txt', { encoding: 'utf8' }).trim() === 'hello'; } catch (_) { return false; } }));
 
+  // ── keyboard button ──
+  await page.evaluate(() => document.activeElement.blur());
+  check('(keyboard put away: nothing is focused)', await page.evaluate(() => !document.activeElement.classList.contains('xterm-helper-textarea')));
+  await page.locator('#kbd').tap();
+  check('keyboard button focuses the terminal (brings the keyboard up)', await page.evaluate(() => document.activeElement.classList.contains('xterm-helper-textarea')));
+  await page.keyboard.type('echo kbd-$((8+1))'); await page.keyboard.press('Enter');
+  check('and typing works right away', await waitText(page, 'kbd-9'));
+  // with the keyboard showing (page much shorter), the button puts it away
+  await page.setViewportSize({ width: 412, height: 430 });
+  await sleep(300);
+  await page.locator('#kbd').tap();
+  check('pressed again while the keyboard shows, it puts it away', await page.evaluate(() => !document.activeElement.classList.contains('xterm-helper-textarea')));
+  await page.setViewportSize({ width: 412, height: 780 });
+  await sleep(300);
+  await page.locator('#kbd').tap();
+
+  // ── function keys ──
+  await type(page, 'clear; cat -v');
+  await sleep(300);
+  await page.locator('#fn').tap();
+  check('Fn shows the F-key row', await page.locator('#keys [data-seq=f1]').isVisible() && !(await page.locator('#keys [data-seq=esc]').isVisible()));
+  await page.screenshot({ path: `${SHOTS}/7-fn-row.png` });
+  await page.locator('#keys [data-seq=f1]').tap();
+  await page.locator('#keys [data-seq=f8]').tap();
+  await page.locator('#keys [data-seq=f10]').tap();
+  await page.locator('#keys [data-seq=del]').tap();
+  check('F1, F8, F10 and Del reach the program', await waitText(page, '^[OP^[[19~^[[21~^[[3~'), JSON.stringify(await text(page)));
+  check('Fn row keeps the terminal focused', await page.evaluate(() => document.activeElement.classList.contains('xterm-helper-textarea')));
+  await page.locator('#fn').tap();
+  check('Fn again brings the usual keys back', await page.locator('#keys [data-seq=esc]').isVisible() && !(await page.locator('#keys [data-seq=f1]').isVisible()));
+  await page.locator('#keys [data-mod=ctrl]').tap(); await page.keyboard.type('c');
+
+  // ── scrolling back ──
+  await type(page, 'clear; seq 1 300');
+  await waitText(page, '300');
+  const hist = () => page.evaluate(() => { const b = state.open.get(state.current).term.buffer.active; return { top: b.viewportY, base: b.baseY }; });
+  let h = await hist();
+  check(`output that scrolled off is kept (${h.base} lines)`, h.base >= 250 && h.top === h.base, JSON.stringify(h));
+  check('no "newest" button while at the bottom', !(await page.locator('#bottom').isVisible()));
+  // A finger dragged down the screen, as real touch events.
+  const cdp = await ctx.newCDPSession(page);
+  const swipe = async (fromY, toY) => {
+    const pt = (y) => [{ x: 200, y, id: 1 }];
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: pt(fromY) });
+    for (let i = 1; i <= 10; i++) {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: pt(fromY + ((toY - fromY) * i) / 10) });
+      await sleep(16);
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await sleep(700);
+  };
+  await swipe(250, 600);
+  const up = await hist();
+  check(`swiping down with a finger scrolls back (${up.base - up.top} lines)`, up.top < up.base - 5, JSON.stringify(up));
+  const seen = await text(page);
+  check('earlier output is on screen', /\b2[0-9][0-9]\b/.test(seen) && !seen.includes('300'), JSON.stringify(seen.slice(0, 80)));
+  check('"newest" button appears', await page.locator('#bottom').isVisible());
+  await page.screenshot({ path: `${SHOTS}/8-scrolled-back.png` });
+  await swipe(300, 150);
+  const down = await hist();
+  check('swiping up scrolls forward again', down.top > up.top, JSON.stringify(down));
+  await swipe(250, 600);
+  await page.locator('#bottom').tap();
+  h = await hist();
+  check('"newest" button jumps to the bottom and hides', h.top === h.base && !(await page.locator('#bottom').isVisible()));
+  await swipe(250, 600);
+  await page.keyboard.type('echo typed-after-scroll');
+  await page.keyboard.press('Enter');
+  h = await hist();
+  check('typing jumps back to the bottom', await waitText(page, 'typed-after-scroll') && h.top === h.base);
+  await page.mouse.move(200, 300);
+  await page.mouse.wheel(0, -600);
+  await sleep(400);
+  h = await hist();
+  check('mouse wheel scrolls back too', h.top < h.base, JSON.stringify(h));
+  await page.locator('#bottom').tap();
+  await type(page, 'clear');
+  await sleep(300);
+
+  // ── held keys, pinch, long press ──
+  await type(page, 'clear; cat -v');
+  await sleep(300);
+  await page.locator('#fn').tap();
+  const f7 = await page.locator('#keys [data-seq=f1]').boundingBox();
+  const hold = (type, pts) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: pts });
+  await hold('touchStart', [{ x: f7.x + f7.width / 2, y: f7.y + f7.height / 2, id: 1 }]);
+  await sleep(900);
+  await hold('touchEnd', []);
+  await sleep(300);
+  const reps = ((await text(page)).match(/\^\[OP/g) || []).length;
+  check(`a held key repeats (${reps} times in 0.9 s)`, reps >= 4 && reps <= 12);
+  await sleep(400);
+  const after = ((await text(page)).match(/\^\[OP/g) || []).length;
+  check('and stops when the finger lifts', after === reps);
+  await page.locator('#fn').tap();
+  await page.locator('#keys [data-mod=ctrl]').tap(); await page.keyboard.type('c');
+  const fontBefore = await page.evaluate(() => state.font);
+  const two = (d) => [{ x: 206 - d, y: 300, id: 1 }, { x: 206 + d, y: 300, id: 2 }];
+  await hold('touchStart', two(40));
+  for (const d of [45, 50, 55, 60]) { await hold('touchMove', two(d)); await sleep(20); }
+  await hold('touchEnd', []);
+  await sleep(300);
+  const fontBig = await page.evaluate(() => state.font);
+  check(`pinching out makes the text bigger (${fontBefore} -> ${fontBig})`, fontBig > fontBefore);
+  const zoomSize = await page.evaluate(() => { const t = state.open.get(state.current).term; return `${t.rows} ${t.cols}`; });
+  await type(page, 'clear; stty size');
+  check(`the session follows the new size (${zoomSize})`, await waitText(page, zoomSize), JSON.stringify(await text(page)));
+  check('pinching does not zoom the page itself', (await page.evaluate(() => window.visualViewport.scale)) === 1);
+  await hold('touchStart', two(60));
+  for (const d of [55, 50, 45, 40]) { await hold('touchMove', two(d)); await sleep(20); }
+  await hold('touchEnd', []);
+  await sleep(300);
+  check('pinching in makes it smaller again', (await page.evaluate(() => state.font)) === fontBefore);
+  await hold('touchStart', [{ x: 200, y: 350, id: 1 }]);
+  await sleep(800);
+  await hold('touchEnd', []);
+  check('holding a finger on the terminal opens the menu', await waitFor(() => page.locator('#menu').isVisible(), 2000));
+  await page.locator('#menu [data-act=dismiss]').tap();
+  await page.locator('.term:not([hidden])').tap({ position: { x: 150, y: 200 } });
+  check('a plain tap focuses the terminal', await page.evaluate(() => document.activeElement.classList.contains('xterm-helper-textarea')));
+  await type(page, 'clear; echo first-tab-mark');
+  await waitText(page, 'first-tab-mark');
+
   // ── tabs inside a session ──
   await page.locator('#keys [data-tab=new]').tap();
   check('+Tab adds a tab (count shown on the session)', await waitFor(async () => (await chip(page, 'aa').textContent()).includes('(2)')));
   await type(page, 'echo second-tab');
   await waitText(page, 'second-tab');
   await page.locator('#keys [data-tab=prev]').tap();
-  const prevOk = await waitFor(async () => { const t = await text(page); return t.includes('webvim.txt') && !t.includes('second-tab'); });
+  const prevOk = await waitFor(async () => { const t = await text(page); return t.includes('first-tab-mark') && !t.includes('second-tab'); });
   check('‹Tab goes to the other tab', prevOk, JSON.stringify(await text(page)));
   await page.locator('#keys [data-tab=next]').tap();
   check('Tab› comes back', await waitText(page, 'second-tab'));
@@ -130,6 +255,7 @@ const current = (page) => page.evaluate(() => state.current);
   await waitFor(async () => (await current(page) || '').endsWith('.bb'));
   await sleep(600);
   await type(page, 'echo in-bb');
+  check('page title follows the session on screen', await waitFor(async () => (await page.title()).startsWith('bb (')), await page.title());
   check('second session opens next to the first', await waitText(page, 'in-bb') && (await page.evaluate(() => state.open.size)) === 2);
   check('both stay attached', /\.aa\s.*Attached/.test(screenLs()) && /\.bb\s.*Attached/.test(screenLs()));
   await chip(page, 'aa').tap();
@@ -276,6 +402,7 @@ const current = (page) => page.evaluate(() => state.current);
   await page.tap('#more');
   await page.locator('#menu [data-act=logout]').tap();
   check('sign out returns to the sign-in form', await waitFor(() => page.locator('#login').isVisible()));
+  check('title is plain again', (await page.title()) === 'mcscreen');
   await page.reload();
   check('and stays signed out', await waitFor(() => page.locator('#login').isVisible()));
   check('sessions were released', await waitFor(() => !/Attached/.test(screenLs())));

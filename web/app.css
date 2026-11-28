@@ -85,7 +85,21 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid 
   padding-bottom: calc(5px + env(safe-area-inset-bottom));
 }
 #keys::-webkit-scrollbar, #chips::-webkit-scrollbar { display: none; }
+#keys .layer { display: flex; gap: 6px; }
 #keys button { flex: none; min-width: 46px; padding: 0 10px; font-size: 14px; }
+/* Fn stays in view while the rest of the row scrolls. */
+#pinned {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  display: flex;
+  gap: 6px;
+  flex: none;
+  background: var(--panel);
+  box-shadow: 6px 0 6px var(--panel);
+}
+#fn, #kbd { color: var(--accent); }
+#kbd { font-size: 20px; }
 #keys button.on { background: var(--accent); color: #001; border-color: var(--accent); }
 #keys .tabkey { color: var(--accent); }
 
@@ -112,9 +126,25 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid 
 #add, #more { flex: none; min-width: 40px; min-height: 36px; padding: 0; font-size: 20px; line-height: 1; }
 
 #terms { flex: 1; min-height: 0; position: relative; background: var(--bg); }
-.term { position: absolute; inset: 0; padding: 2px 0 0 3px; }
+.term { position: absolute; inset: 0; padding: 2px 0 0 3px; touch-action: none; }
 .term .xterm { height: 100%; }
-.term .xterm-viewport { overflow-y: hidden !important; }
+
+/* Jump back to the newest output after scrolling up. */
+#bottom {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 4;
+  width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border-radius: 22px;
+  background: var(--accent);
+  color: #001;
+  border: 0;
+  font-size: 20px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .6);
+}
 
 #empty {
   position: absolute;

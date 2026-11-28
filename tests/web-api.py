@@ -230,7 +230,9 @@ got, end = "", time.time() + 8
 while got != big and time.time() < end:   # the shell writes the file a moment later
     w.pump(0.3)
     got = open("paste.txt").read() if os.path.exists("paste.txt") else ""
-check("large paste arrives whole", got == big, f"{len(got)} of {len(big)} bytes")
+diff = next((k for k in range(min(len(got), len(big))) if got[k] != big[k]), min(len(got), len(big)))
+check("large paste arrives whole", got == big,
+      f"{len(got)} of {len(big)} bytes; first difference at {diff}: expected {big[diff-12:diff+12]!r} got {got[diff-12:diff+12]!r}")
 w.out = b""
 w.keys("seq 1 60000; echo flood-$((1+1))\r")
 check("large output arrives", w.wait_for("flood-2", 20) and b"59999" in w.out)
