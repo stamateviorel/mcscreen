@@ -111,6 +111,10 @@ and delete the lines between `# >>> mcscreen >>>` and `# <<< mcscreen <<<` in
   no longer receive those keys.
 - When mcscreen first adds the bars to an already running session, the
   window loses two rows and its top lines move into scrollback.
+- Opening a session from mcscreen detaches it from any other terminal first
+  (for example a phone you left connected), so its windows always take the
+  size of the terminal you are using now. The other terminal drops back to
+  its mcscreen menu.
 - The key bar is at the bottom because GNU screen 4.x can only draw one bar
   at the top of the terminal.
 - For the session you are in, the tabs are shown with their number and title

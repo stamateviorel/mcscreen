@@ -592,13 +592,14 @@ impl App {
             }
             let _ = screen_x(&sess.id, &["setenv", "MCS_NAV", "none"]);
             let bars = spawn_bars(sess.id.clone());
-            // -x attaches whether or not the session is already attached elsewhere.
-            let result = run_foreground(term, Command::new("screen").args(["-x", &sess.id]));
+            // -d -r detaches the session from any other terminal first, so its
+            // windows take the size of this terminal (not of a phone left attached).
+            let result = run_foreground(term, Command::new("screen").args(["-d", "-r", &sess.id]));
             drop(bars);
             match result? {
                 Ok(st) if st.success() => self.info(format!("Returned from {}", sess.id)),
                 Ok(st) => {
-                    self.error(format!("screen -x {} exited with {}", sess.id, st));
+                    self.error(format!("screen -d -r {} exited with {}", sess.id, st));
                     break;
                 }
                 Err(e) => {
