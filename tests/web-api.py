@@ -138,13 +138,35 @@ r, body = req("GET", "/")
 check("page is served over HTTPS with a verified certificate", r.status == 200 and "<title>mcscreen</title>" in body)
 check("security headers present", "default-src 'self'" in (r.getheader("Content-Security-Policy") or "") and r.getheader("X-Frame-Options") == "DENY")
 for path, marker in [("/app.js", "startApp"), ("/app.css", "--accent"), ("/vendor/xterm.js", "Terminal"),
-                     ("/vendor/addon-fit.js", "FitAddon"), ("/vendor/xterm.css", ".xterm"), ("/manifest.webmanifest", '"standalone"')]:
+                     ("/vendor/addon-fit.js", "FitAddon"), ("/vendor/xterm.css", ".xterm")]:
     r, body = req("GET", path)
     check(f"asset {path}", r.status == 200 and marker in body)
 r, body = req("GET", "/sw.js")
 check("service worker carries the version", r.status == 200 and "__VERSION__" not in body and "mcscreen-0." in body)
-r, data = req("GET", "/icon-512.png", raw=True)
-check("icon is a PNG", data[:4] == b"\x89PNG" and r.getheader("Content-Type") == "image/png")
+# name, colour and icon of this server (set by `mcscreen --web name "Test box" orange`)
+r, body = req("GET", "/api/info")
+info = json.loads(body)
+check("server reports its own name and colour", info["name"] == "Test box" and info["color"] == "#ff9f43", body)
+r, body = req("GET", "/manifest.webmanifest")
+man = json.loads(body)
+check("app manifest carries the server's name", man["name"] == "Test box" and man["short_name"] == "Test box"
+      and man["display"] == "standalone" and len(man["icons"]) == 3, body)
+import zlib
+for size in (192, 512):
+    r, data = req("GET", f"/icon-{size}.png", raw=True)
+    ok = data[:8] == b"\x89PNG\r\n\x1a\n" and r.getheader("Content-Type") == "image/png"
+    pos, chunks = 8, {}
+    while ok and pos < len(data):
+        n = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind, payload = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + n]
+        ok = zlib.crc32(kind + payload) == struct.unpack(">I", data[pos + 8 + n:pos + 12 + n])[0]
+        chunks[kind] = payload
+        pos += 12 + n
+    w, h, depth, ctype = struct.unpack(">IIBB", chunks.get(b"IHDR", b"\0" * 13)[:10])
+    pixels = zlib.decompress(chunks.get(b"IDAT", b""))
+    check(f"icon {size} is a valid PNG in the server's colour",
+          ok and (w, h) == (size, size) and len(pixels) == size * (size // 8 + 1)
+          and chunks[b"PLTE"] == bytes([0, 0, 0, 0xff, 0x9f, 0x43]) and any(pixels))
 r, body = req("GET", "/cert")
 check("authority certificate can be downloaded (and only that)", r.status == 200 and body.count("BEGIN CERTIFICATE") == 1
       and "PRIVATE" not in body and body.strip() == open(CA).read().strip())

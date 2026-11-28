@@ -13,6 +13,7 @@ const state = {
   ctrl: false,
   alt: false,
   timer: null,
+  info: { name: 'mcscreen', color: '#2ec4c4' }, // this server's name and colour
   fullHeight: 0,         // tallest visible area seen (no on-screen keyboard)
   fullWidth: 0,
 };
@@ -40,7 +41,7 @@ function showLogin() {
   clearInterval(state.timer);
   for (const id of [...state.open.keys()]) closeView(id);
   $('#app').hidden = true;
-  document.title = 'mcscreen';
+  document.title = state.info.name;
   $('#login').hidden = false;
   $('#password').value = '';
   $('#password').focus();
@@ -107,8 +108,8 @@ function renderChips() {
   // Page title: the session on screen and the programs in its tabs.
   const shown = state.sessions.find((s) => s.id === state.current);
   document.title = shown
-    ? `${shown.name}${shown.tabs.length ? ` (${shown.tabs.join(', ')})` : ''} - mcscreen`
-    : 'mcscreen';
+    ? `${shown.name}${shown.tabs.length ? ` (${shown.tabs.join(', ')})` : ''} - ${state.info.name}`
+    : state.info.name;
   $('#empty').hidden = state.current !== null;
   $('#empty-text').textContent = state.sessions.length
     ? 'Tap a session above to open it.'
@@ -143,6 +144,7 @@ function setMod(name, on) {
 
 // Typed text, with the sticky Ctrl / Alt keys of the key bar applied.
 function typed(view, text) {
+  if (view.stopRoll) view.stopRoll();
   if (state.ctrl && text.length === 1) {
     const c = text.toUpperCase().charCodeAt(0);
     if (c >= 64 && c <= 95) text = String.fromCharCode(c - 64);
@@ -166,7 +168,7 @@ function createView(id) {
     cursorBlink: true,
     scrollback: 5000, // what scrolls off the top can be scrolled back to
     allowProposedApi: false,
-    theme: { background: '#000000', foreground: '#d6dde3', cursor: '#2ec4c4' },
+    theme: { background: '#000000', foreground: '#d6dde3', cursor: state.info.color },
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
@@ -210,6 +212,7 @@ function touchScroll(view) {
       sendKeys(view, step.repeat(Math.min(10, Math.abs(lines))));
     }
   };
+  view.stopRoll = () => cancelAnimationFrame(spin); // a flick still rolling
   const opts = { capture: true, passive: false };
   let pinch = null, press = 0, pressed = false;
   const spread = (ev) => Math.hypot(
@@ -401,6 +404,7 @@ function showOverlay(info) {
 $('#bottom').addEventListener('click', () => {
   const view = state.open.get(state.current);
   if (view) {
+    view.stopRoll();
     view.term.scrollToBottom();
     view.term.focus();
   }
@@ -658,7 +662,7 @@ $('#empty-new').addEventListener('click', newSession);
 
 $('#more').addEventListener('click', () => {
   const has = state.current !== null;
-  $('#menu-title').textContent = has ? `Session: ${sessionName(state.current)}` : 'mcscreen';
+  $('#menu-title').textContent = has ? `Session: ${sessionName(state.current)}` : state.info.name;
   for (const b of document.querySelectorAll('#menu [data-act]')) {
     const needs = ['newtab', 'rename', 'close', 'kill', 'copy', 'paste'].includes(b.dataset.act);
     b.hidden = needs && !has;
@@ -800,7 +804,6 @@ $('#menu').addEventListener('click', async (ev) => {
 // ───────────── start ─────────────
 
 async function startApp() {
-  api('/api/me').then((me) => { $('#version').textContent = `mcscreen ${me.version}`; }).catch(() => {});
   $('#login').hidden = true;
   $('#app').hidden = false;
   layout();
@@ -816,6 +819,15 @@ async function startApp() {
     // Fails on a certificate the device does not trust; the page works anyway.
     navigator.serviceWorker.register('/sw.js').catch((e) => { install.swError = e; });
   }
+  // Each server has its own name and colour, so several can be told apart.
+  try {
+    const info = await (await fetch('/api/info')).json();
+    state.info = info;
+    document.documentElement.style.setProperty('--accent', info.color);
+    document.title = info.name;
+    $('#login h1').textContent = info.name;
+    $('#version').textContent = `${info.name} - mcscreen ${info.version}`;
+  } catch (_) { /* offline: defaults */ }
   try {
     const me = await fetch('/api/me');
     if (me.ok) return startApp();

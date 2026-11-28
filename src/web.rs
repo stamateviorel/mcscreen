@@ -45,18 +45,11 @@ const MAX_CONNECTIONS: usize = 64;
 
 // ───────────────────────────── bundled web app ─────────────────────────────
 
-const ASSETS: [(&str, &str, &[u8]); 10] = [
+const ASSETS: [(&str, &str, &[u8]); 7] = [
     ("/", "text/html; charset=utf-8", include_bytes!("../web/index.html")),
     ("/app.js", "text/javascript; charset=utf-8", include_bytes!("../web/app.js")),
     ("/app.css", "text/css; charset=utf-8", include_bytes!("../web/app.css")),
     ("/sw.js", "text/javascript; charset=utf-8", include_bytes!("../web/sw.js")),
-    (
-        "/manifest.webmanifest",
-        "application/manifest+json",
-        include_bytes!("../web/manifest.webmanifest"),
-    ),
-    ("/icon-192.png", "image/png", include_bytes!("../web/icon-192.png")),
-    ("/icon-512.png", "image/png", include_bytes!("../web/icon-512.png")),
     ("/vendor/xterm.js", "text/javascript; charset=utf-8", include_bytes!("../web/vendor/xterm.js")),
     ("/vendor/xterm.css", "text/css; charset=utf-8", include_bytes!("../web/vendor/xterm.css")),
     (
@@ -65,6 +58,107 @@ const ASSETS: [(&str, &str, &[u8]); 10] = [
         include_bytes!("../web/vendor/addon-fit.js"),
     ),
 ];
+
+// ───────────────────────────── name, colour, icon ─────────────────────────────
+
+/// Colours a server can have (icon, highlights), so that several servers
+/// installed as apps on one phone can be told apart.
+const COLOURS: [(&str, [u8; 3]); 8] = [
+    ("cyan", [0x2e, 0xc4, 0xc4]),
+    ("green", [0x5f, 0xd0, 0x68]),
+    ("orange", [0xff, 0x9f, 0x43]),
+    ("magenta", [0xd7, 0x7b, 0xff]),
+    ("yellow", [0xf4, 0xd0, 0x3f]),
+    ("red", [0xff, 0x6b, 0x6b]),
+    ("blue", [0x5a, 0xa9, 0xff]),
+    ("white", [0xe6, 0xe6, 0xe6]),
+];
+
+impl WebConfig {
+    /// The name shown as the app's name: the chosen one, else the host name.
+    fn app_name(&self) -> String {
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        let host = hostname();
+        if host.is_empty() { "mcscreen".into() } else { host }
+    }
+
+    /// The chosen colour, else one picked from the name (so two servers
+    /// usually differ without anybody choosing).
+    fn colour(&self) -> (&'static str, [u8; 3]) {
+        if let Some(c) = COLOURS.iter().find(|(n, _)| *n == self.color) {
+            return *c;
+        }
+        let sum = self.app_name().bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b.into()));
+        COLOURS[sum as usize % COLOURS.len()]
+    }
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+/// The app icon (">_" in the server's colour on black) as a PNG: two colours,
+/// one bit per pixel, stored without compression.
+fn icon_png(size: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let u = size as f32 / 16.0;
+    // The same shapes at every size: a ">" made of steps, then "_".
+    let mut rects: Vec<(f32, f32, f32, f32)> = [(4, 5), (5, 6), (6, 7), (7, 8), (6, 9), (5, 10), (4, 11)]
+        .iter()
+        .map(|&(x, y)| (x as f32, y as f32, x as f32 + 1.4, y as f32 + 1.0))
+        .collect();
+    rects.push((8.6, 10.6, 12.0, 11.6));
+    let stride = (size as usize).div_ceil(8);
+    let mut raw = vec![0u8; (stride + 1) * size as usize]; // each row: filter byte + bits
+    for (x0, y0, x1, y1) in rects {
+        for y in (y0 * u) as usize..(y1 * u) as usize {
+            for x in (x0 * u) as usize..(x1 * u) as usize {
+                raw[y * (stride + 1) + 1 + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    // zlib stream of "stored" blocks.
+    let mut z = vec![0x78, 0x01];
+    let mut blocks = raw.chunks(65535).peekable();
+    while let Some(block) = blocks.next() {
+        z.push(u8::from(blocks.peek().is_none()));
+        z.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        z.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        png.extend_from_slice(&body);
+        png.extend_from_slice(&crc32(&body).to_be_bytes());
+    };
+    let mut header = Vec::new();
+    header.extend_from_slice(&size.to_be_bytes());
+    header.extend_from_slice(&size.to_be_bytes());
+    header.extend_from_slice(&[1, 3, 0, 0, 0]); // 1 bit, palette
+    chunk(b"IHDR", &header);
+    chunk(b"PLTE", &[0, 0, 0, rgb[0], rgb[1], rgb[2]]);
+    chunk(b"IDAT", &z);
+    chunk(b"IEND", &[]);
+    png
+}
 
 // ───────────────────────────── settings ─────────────────────────────
 
@@ -78,6 +172,10 @@ struct WebConfig {
     password: String,
     /// Key that signs login cookies (hex).
     secret: String,
+    /// App name shown on the phone ("" = the host name).
+    name: String,
+    /// One of COLOURS ("" = picked from the name).
+    color: String,
 }
 
 fn dir() -> PathBuf {
@@ -107,6 +205,8 @@ fn load_config() -> WebConfig {
             "tls" => c.tls = v != "off",
             "password" => c.password = v.to_string(),
             "secret" => c.secret = v.to_string(),
+            "name" => c.name = v.to_string(),
+            "color" => c.color = v.to_string(),
             _ => {}
         }
     }
@@ -125,12 +225,14 @@ fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
 fn save_config(c: &WebConfig) -> io::Result<()> {
     let text = format!(
         "# mcscreen web interface. Managed by `mcscreen --web ...`.\n\
-         port = {}\nbind = {}\ntls = {}\npassword = {}\nsecret = {}\n",
+         port = {}\nbind = {}\ntls = {}\npassword = {}\nsecret = {}\nname = {}\ncolor = {}\n",
         c.port,
         c.bind,
         if c.tls { "on" } else { "off" },
         c.password,
-        c.secret
+        c.secret,
+        c.name,
+        c.color
     );
     write_private(&web_path(), text.as_bytes())
 }
@@ -455,6 +557,8 @@ struct Server {
     cfg: WebConfig,
     secret: Vec<u8>,
     tls: Option<Arc<ServerConfig>>,
+    /// App icons in this server's colour: 192 and 512 pixels.
+    icons: [Vec<u8>; 2],
     /// Wrong passwords per address: (count, time of the first).
     fails: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     connections: AtomicUsize,
@@ -542,7 +646,9 @@ fn run() -> i32 {
         cfg.bind,
         cfg.port
     );
+    let rgb = cfg.colour().1;
     let server = Arc::new(Server {
+        icons: [icon_png(192, rgb), icon_png(512, rgb)],
         cfg,
         secret,
         tls,
@@ -621,7 +727,37 @@ fn route(server: &Server, conn: &mut Conn, req: &Request, peer: SocketAddr) -> i
     let fail = |conn: &mut Conn, msg: &str| {
         respond_json(conn, "400 Bad Request", &format!("{{\"error\":\"{}\"}}", json_escape(msg)))
     };
+    let colour = {
+        let [r, g, b] = server.cfg.colour().1;
+        format!("#{r:02x}{g:02x}{b:02x}")
+    };
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/icon-192.png") => respond(conn, "200 OK", "image/png", "", &server.icons[0]),
+        ("GET", "/icon-512.png") => respond(conn, "200 OK", "image/png", "", &server.icons[1]),
+        // Name and colour of this server (public: the sign-in page shows them).
+        ("GET", "/api/info") => respond_json(
+            conn,
+            "200 OK",
+            &format!(
+                "{{\"name\":\"{}\",\"color\":\"{colour}\",\"version\":\"{}\"}}",
+                json_escape(&server.cfg.app_name()),
+                env!("CARGO_PKG_VERSION")
+            ),
+        ),
+        ("GET", "/manifest.webmanifest") => {
+            let name = json_escape(&server.cfg.app_name());
+            let body = format!(
+                "{{\"name\":\"{name}\",\"short_name\":\"{name}\",\
+                 \"description\":\"GNU screen sessions on {name} (mcscreen)\",\
+                 \"id\":\"/\",\"start_url\":\"/\",\"scope\":\"/\",\"display\":\"standalone\",\
+                 \"orientation\":\"any\",\"background_color\":\"#000000\",\"theme_color\":\"#000000\",\
+                 \"icons\":[\
+                 {{\"src\":\"/icon-192.png\",\"sizes\":\"192x192\",\"type\":\"image/png\",\"purpose\":\"any\"}},\
+                 {{\"src\":\"/icon-512.png\",\"sizes\":\"512x512\",\"type\":\"image/png\",\"purpose\":\"any\"}},\
+                 {{\"src\":\"/icon-512.png\",\"sizes\":\"512x512\",\"type\":\"image/png\",\"purpose\":\"maskable\"}}]}}"
+            );
+            respond(conn, "200 OK", "application/manifest+json", "", body.as_bytes())
+        }
         ("GET", path) if !path.starts_with("/api/") && path != "/cert" => {
             match ASSETS.iter().find(|(p, _, _)| *p == path) {
                 Some((p, ctype, data)) if *p == "/sw.js" => {
@@ -1366,6 +1502,40 @@ fn password() -> i32 {
     0
 }
 
+/// `mcscreen --web name [NAME [COLOUR]]`: what the app is called on a phone
+/// and which colour it has - to tell several servers apart.
+fn name(args: &[String]) -> i32 {
+    let mut c = load_config();
+    let colours: Vec<&str> = COLOURS.iter().map(|(n, _)| *n).collect();
+    if args.is_empty() {
+        println!("Name: {}\nColour: {}", c.app_name(), c.colour().0);
+        println!("Change with:  mcscreen --web name NAME [{}]", colours.join("|"));
+        return 0;
+    }
+    let new_name = args[0].trim();
+    if new_name.is_empty() || new_name.chars().count() > 30 || new_name.chars().any(char::is_control) {
+        eprintln!("mcscreen: the name must have 1 to 30 characters");
+        return 2;
+    }
+    if let Some(colour) = args.get(1) {
+        if !colours.contains(&colour.as_str()) {
+            eprintln!("mcscreen: unknown colour '{colour}' (use one of: {})", colours.join(", "));
+            return 2;
+        }
+        c.color = colour.clone();
+    }
+    c.name = new_name.to_string();
+    if let Err(e) = save_config(&c) {
+        eprintln!("mcscreen: cannot write {}: {e}", web_path().display());
+        return 1;
+    }
+    restart_if_running();
+    println!("This server is now called '{}' (colour: {}).", c.app_name(), c.colour().0);
+    println!("An app that is already installed keeps its old name and icon: remove it from the");
+    println!("phone and install it again from the page's menu.");
+    0
+}
+
 fn cert(extra: &[String]) -> i32 {
     match make_cert(extra) {
         Ok((names, new_ca)) => {
@@ -1398,6 +1568,8 @@ mcscreen --web on [--port N] [--bind ADDRESS] [--no-tls] [--no-service]
 mcscreen --web off      stop and disable it
 mcscreen --web status   is it running, and at which addresses
 mcscreen --web password change the password
+mcscreen --web name [NAME [COLOUR]]
+                        the app's name and colour on phones (to tell servers apart)
 mcscreen --web cert [NAME...]
                         new certificate; extra host names or addresses can be added
 mcscreen --web run      run the server in the foreground (what the service does)
@@ -1412,6 +1584,7 @@ pub fn main(args: &[String]) -> i32 {
         Some("status") => status(),
         Some("password") | Some("passwd") => password(),
         Some("cert") => cert(&args[1..]),
+        Some("name") => name(&args[1..]),
         _ => {
             eprint!("{USAGE}");
             2
@@ -1437,6 +1610,20 @@ mod tests {
         assert!(!token_valid(secret, &old));
         let (expiry, sig) = token.split_once('.').unwrap();
         assert!(!token_valid(secret, &format!("{}9.{sig}", expiry)));
+    }
+
+    #[test]
+    fn icon_is_a_valid_png() {
+        let png = icon_png(192, [1, 2, 3]);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(png[16..24], [0, 0, 0, 192, 0, 0, 0, 192]);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+        let named = WebConfig { name: "Garage".into(), color: "red".into(), ..Default::default() };
+        assert_eq!((named.app_name().as_str(), named.colour().0), ("Garage", "red"));
+        let auto = WebConfig { name: "Garage".into(), ..Default::default() };
+        assert_eq!(auto.colour(), auto.colour());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 // Data (sessions, terminals) always comes from the server.
 const CACHE = 'mcscreen-__VERSION__';
 const SHELL = ['/', '/app.css', '/app.js', '/vendor/xterm.js', '/vendor/xterm.css',
-  '/vendor/addon-fit.js', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
+  '/vendor/addon-fit.js', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/api/info'];
 
 self.addEventListener('install', (ev) => {
   ev.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -18,7 +18,7 @@ self.addEventListener('activate', (ev) => {
 self.addEventListener('fetch', (ev) => {
   const url = new URL(ev.request.url);
   if (ev.request.method !== 'GET' || url.origin !== location.origin) return;
-  if (url.pathname.startsWith('/api/') || url.pathname === '/ws' || url.pathname === '/cert') return;
+  if ((url.pathname.startsWith('/api/') && url.pathname !== '/api/info') || url.pathname === '/ws' || url.pathname === '/cert') return;
   // Newest from the server when reachable, the kept copy otherwise.
   ev.respondWith(
     fetch(ev.request)

@@ -146,6 +146,7 @@ mcscreen --web status      # running? at which addresses?
 mcscreen --web off         # stop and disable (sessions keep running)
 mcscreen --web password    # change the password (signs everyone out)
 mcscreen --web cert NAME   # new certificate, with an extra host name/address
+mcscreen --web name "Garage" orange   # app name and colour of this server
 mcscreen --web on --port 9000 --bind 10.0.0.2   # another port / one address only
 ```
 
@@ -187,6 +188,14 @@ be *installed* ("Add to home screen", full screen, own icon). To install:
 4. Open the `⋮` menu: it now shows **Install as app** (or tells you which
    entry of the browser's own menu to use). If something is still missing,
    the same place says what.
+
+**Several servers.** Each server is its own app on the phone. So that they
+can be told apart, a server's app carries its name (the host name unless you
+choose one) and its own colour for the icon and the highlights in the page:
+`mcscreen --web name "Garage" orange` (colours: cyan, green, orange, magenta,
+yellow, red, blue, white; without one, a colour is picked from the name).
+Each server has its own certificate authority to install. An app that is
+already installed keeps its old name and icon - remove it and install again.
 
 The server certificate lists the server's host name and addresses at the time
 it was made. If you reach the server under another name or address, add it:

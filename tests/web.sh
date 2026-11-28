@@ -28,6 +28,7 @@ trap 'stop; allquit' EXIT
 allquit; rm -rf "$HOME/.config"
 "$BIN" --setup > /dev/null
 MCSCREEN_WEB_PASSWORD="test-pass-123" "$BIN" --web on --port "$PORT" --bind 127.0.0.1 --no-service > /dev/null || exit 1
+"$BIN" --web name "Test box" orange > /dev/null || exit 1
 rc=0
 
 echo "──────── API and terminal protocol ────────"

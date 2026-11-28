@@ -51,6 +51,9 @@ const current = (page) => page.evaluate(() => state.current);
 
   // ── sign in ──
   await page.goto(URL);
+  check('sign-in page shows this server\'s name and colour', await waitFor(async () => (await page.textContent('#login h1')) === 'Test box')
+    && (await page.title()) === 'Test box'
+    && (await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim())) === '#ff9f43');
   check('sign-in form is shown first', await page.locator('#login').isVisible() && !(await page.locator('#app').isVisible()));
   await page.screenshot({ path: `${SHOTS}/1-login.png` });
   await page.fill('#password', 'not-the-password');
@@ -66,7 +69,7 @@ const current = (page) => page.evaluate(() => state.current);
   check('nothing is opened by itself when there are several', (await current(page)) === null && await page.locator('#empty').isVisible());
   await chip(page, 'aa').tap();
   check('tapping a session opens a terminal', await waitFor(async () => (await current(page) || '').endsWith('.aa')) && await waitFor(() => page.locator('.term .xterm').first().isVisible()));
-  check('page title names the session and its program', await waitFor(async () => (await page.title()) === 'aa (bash) - mcscreen'), await page.title());
+  check('page title names the session and its program', await waitFor(async () => (await page.title()) === 'aa (bash) - Test box'), await page.title());
   await sleep(800);
   await type(page, 'echo hi-$((40+2)); stty size');
   check('typing works and output shows', await waitText(page, 'hi-42'));
@@ -394,7 +397,7 @@ const current = (page) => page.evaluate(() => state.current);
   const sw = await waitFor(() => page.evaluate(async () => !!(await navigator.serviceWorker.getRegistration()) && (await caches.keys()).some((k) => k.startsWith('mcscreen-'))), 8000);
   check('service worker registered and app files cached', sw);
   const manifest = await page.evaluate(async () => (await fetch(document.querySelector('link[rel=manifest]').href)).json());
-  check('manifest: standalone app with icons', manifest.display === 'standalone' && manifest.icons.length >= 2 && manifest.start_url === '/');
+  check('manifest: standalone app with icons', manifest.display === 'standalone' && manifest.icons.length >= 2 && manifest.start_url === '/' && manifest.name === 'Test box');
   await page.tap('#more');
   const hint = await page.textContent('#install-info');
   check('with a trusted certificate the menu explains how to install', /Install app|Add to Home/.test(hint) && !/does not trust/.test(hint) && !(await page.locator('#cert-link').isVisible()), hint);
@@ -420,7 +423,7 @@ const current = (page) => page.evaluate(() => state.current);
   await page.tap('#more');
   await page.locator('#menu [data-act=logout]').tap();
   check('sign out returns to the sign-in form', await waitFor(() => page.locator('#login').isVisible()));
-  check('title is plain again', (await page.title()) === 'mcscreen');
+  check('title is the server name again', (await page.title()) === 'Test box');
   await page.reload();
   check('and stays signed out', await waitFor(() => page.locator('#login').isVisible()));
   check('sessions were released', await waitFor(() => !/Attached/.test(screenLs())));
