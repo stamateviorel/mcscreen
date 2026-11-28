@@ -17,6 +17,8 @@ pub struct Config {
     pub fkeys: bool,
     /// Look for a newer release on GitHub when the menu starts.
     pub update_check: bool,
+    /// mcscreen draws the bars inside sessions itself, so they can be clicked.
+    pub clickable_bars: bool,
     pub background: Color,
     pub accent: Color,
     /// The same colours as GNU screen colour letters, for the bars.
@@ -31,6 +33,7 @@ impl Default for Config {
         Config {
             fkeys: true,
             update_check: true,
+            clickable_bars: false,
             background: Color::Black,
             accent: Color::Cyan,
             bg_letter: 'k',
@@ -54,6 +57,14 @@ const SAMPLE_CONFIG: &str = "\
 # When the menu starts it asks GitHub whether a newer mcscreen exists and
 # offers to update (press u). Turn off to never contact GitHub on its own.
 #update_check = off
+
+# Clickable bars. mcscreen draws the two bars inside a session itself, so you
+# can click or tap them: a session name in the top bar opens that session, the
+# buttons in the bottom bar open the menu, switch session or tab, or add a tab.
+# Everything the session shows then passes through mcscreen. To select text
+# with the mouse in this mode, hold Shift while dragging. If a program looks
+# wrong, turn this off again.
+#clickable_bars = on
 
 # Colours. background: black, blue or default (the terminal's own).
 # accent: cyan, green, yellow, magenta, red, blue or white.
@@ -103,6 +114,7 @@ pub fn parse_config(text: &str) -> Config {
         let ok = match key.as_str() {
             "fkeys" => switch.map(|v| c.fkeys = v).is_some(),
             "update_check" => switch.map(|v| c.update_check = v).is_some(),
+            "clickable_bars" => switch.map(|v| c.clickable_bars = v).is_some(),
             "background" => background_color(&value)
                 .map(|(col, letter)| {
                     c.background = col;
@@ -302,12 +314,22 @@ fn screenrc_block(c: &Config) -> String {
         format!("# Settings: {}", config_path().display()),
         "# Top bar: session name and its tabs (mcscreen swaps in a live list of all".to_string(),
         "# sessions when it opens one). Bottom bar: the menu / shortcuts.".to_string(),
-        "hardstatus alwaysfirstline".to_string(),
-        format!("hardstatus string '{}'", static_top_bar(c)),
-        format!("caption always '{}'", menu_bar(c)),
+    ];
+    if c.clickable_bars {
+        // mcscreen draws the bars itself in this mode.
+        lines.truncate(2);
+        lines.push("# clickable_bars is on: mcscreen draws the bars itself.".to_string());
+    } else {
+        lines.extend([
+            "hardstatus alwaysfirstline".to_string(),
+            format!("hardstatus string '{}'", static_top_bar(c)),
+            format!("caption always '{}'", menu_bar(c)),
+        ]);
+    }
+    lines.extend([
         "# Ctrl-a ,  /  Ctrl-a .  previous / next session, Ctrl-a m  menu.".to_string(),
         "# They leave a note for mcscreen and detach; mcscreen opens the neighbour.".to_string(),
-    ];
+    ]);
     lines.extend(session_keys(c, false));
     lines.join("\n")
 }

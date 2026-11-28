@@ -1,5 +1,6 @@
 //! mcscreen - a Midnight Commander-style TUI for managing GNU screen sessions.
 
+mod embed;
 mod setup;
 
 use std::{
@@ -208,6 +209,7 @@ KEYS IN THE MENU:
                    tap the buttons in the bottom bar and in dialogs
 
 INSIDE A SESSION:
+    (with clickable_bars = on in the settings, the two bars can be clicked)
     F3 / F4   previous / next session      (or Ctrl-a ,  and  Ctrl-a .)
     F12       back to the mcscreen menu    (or Ctrl-a m)
     F2        new tab                      (or Ctrl-a c)
@@ -438,6 +440,25 @@ fn run_foreground(term: &mut Term, cmd: &mut Command) -> io::Result<io::Result<E
         let _ = event::read()?;
     }
     Ok(status)
+}
+
+/// Show a session: run `cmd` (a `screen` command that attaches to the session
+/// `target`, an id or a name) until the user leaves it. Also returns the id of
+/// the session to open next when one was clicked in the top bar.
+fn open_session(
+    term: &mut Term,
+    cmd: &mut Command,
+    target: &str,
+) -> io::Result<(io::Result<ExitStatus>, Option<String>)> {
+    if config().clickable_bars {
+        let out = embed::run(term, cmd, target.to_string())?;
+        Ok((out.status, out.hop))
+    } else {
+        let bars = spawn_bars(target.to_string());
+        let result = run_foreground(term, cmd);
+        drop(bars);
+        Ok((result?, None))
+    }
 }
 
 // ───────────────────────────── application state ─────────────────────────────
@@ -687,12 +708,11 @@ impl App {
                 break;
             }
             let _ = screen_x(&sess.id, &["setenv", "MCS_NAV", "none"]);
-            let bars = spawn_bars(sess.id.clone());
             // -d -r detaches the session from any other terminal first, so its
             // windows take the size of this terminal (not of a phone left attached).
-            let result = run_foreground(term, Command::new("screen").args(["-d", "-r", &sess.id]));
-            drop(bars);
-            match result? {
+            let (result, hop) =
+                open_session(term, Command::new("screen").args(["-d", "-r", &sess.id]), &sess.id)?;
+            match result {
                 Ok(st) if st.success() => self.info(format!("Returned from {}", sess.id)),
                 Ok(st) => {
                     self.error(format!("screen -d -r {} exited with {}", sess.id, st));
@@ -703,7 +723,15 @@ impl App {
                     break;
                 }
             }
-            match self.neighbour_requested(&sess) {
+            // A session name clicked in the top bar, or F3/F4.
+            let next = match hop {
+                Some(id) => {
+                    self.refresh_list();
+                    self.all.iter().find(|s| s.id == id).cloned()
+                }
+                None => self.neighbour_requested(&sess),
+            };
+            match next {
                 Some(next) => sess = next,
                 None => break,
             }
@@ -739,15 +767,14 @@ impl App {
     }
 
     fn create(&mut self, name: &str, term: &mut Term) -> io::Result<()> {
-        let bars = spawn_bars(name.to_string());
         // Without STY removed, `screen -S` inside a session would only open a
         // new window in that session instead of a new session.
-        let result = run_foreground(
+        let (result, hop) = open_session(
             term,
             Command::new("screen").args(["-S", name]).env_remove("STY"),
-        );
-        drop(bars);
-        let ok = match result? {
+            name,
+        )?;
+        let ok = match result {
             Ok(st) if st.success() => {
                 self.info(format!("Returned from new session '{name}'"));
                 true
@@ -767,7 +794,11 @@ impl App {
             self.table.select(Some(i));
             let sess = self.sessions[i].clone();
             if ok {
-                if let Some(next) = self.neighbour_requested(&sess) {
+                let next = match hop {
+                    Some(id) => self.all.iter().find(|s| s.id == id).cloned(),
+                    None => self.neighbour_requested(&sess),
+                };
+                if let Some(next) = next {
                     return self.attach_chain(term, next);
                 }
             }

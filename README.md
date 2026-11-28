@@ -100,12 +100,32 @@ open on another device restarts itself into the new version.
 ```
 fkeys = off          # do not take F2-F6/F12 inside sessions (for htop, mc, ...)
 update_check = off   # never contact GitHub on its own
+clickable_bars = on  # bars inside sessions can be clicked / tapped (see below)
 background = black   # black, blue or default
 accent = cyan        # cyan, green, yellow, magenta, red, blue or white
 ```
 
 After changing it run `mcscreen --setup` and reopen your sessions from the
 menu. With `fkeys = off` the `Ctrl-a` shortcuts above keep working.
+
+### Clickable bars (optional)
+
+Normally the two bars inside a session are drawn by `screen` and cannot be
+clicked. With `clickable_bars = on` mcscreen draws them itself:
+
+- **Top bar** - click or tap a session name to open that session. `<` and `>`
+  at the ends scroll the list when it does not fit.
+- **Bottom bar** - buttons: `Menu`, `<Session`, `Session>`, `+Tab`, `<Tab`,
+  `Tab>` (shortened on narrow phone screens).
+
+All keys keep working as before. What to know before turning it on:
+
+- Everything the session shows passes through mcscreen, which interprets it
+  as an xterm-like terminal. If a program looks wrong, turn the setting off.
+- mcscreen holds the mouse, so to select text hold **Shift** while dragging
+  (the gesture differs between terminal apps). Mouse clicks are still passed
+  on to programs that ask for the mouse.
+- The setting is per device: one device can use it while another does not.
 
 ## Troubleshooting
 
