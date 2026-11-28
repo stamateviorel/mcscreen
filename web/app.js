@@ -117,6 +117,95 @@ function renderChips() {
   $('#keys').style.visibility = state.current ? 'visible' : 'hidden';
 }
 
+// ───────────── copy and paste ─────────────
+
+let toastTimer = 0;
+function toast(text) {
+  const t = $('#toast');
+  t.textContent = text;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 1300);
+}
+
+async function copyText(text) {
+  if (!text) return false;
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (_) {
+    // Older browsers, or no permission: the classic way.
+    const had = document.activeElement;
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+    document.body.append(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (_e) { /* not allowed */ }
+    ta.remove();
+    if (had && had.focus) had.focus();
+    return ok;
+  }
+}
+
+async function copySelection(view) {
+  const text = view.term.getSelection();
+  if (await copyText(text)) toast('Copied');
+  return text;
+}
+
+async function pasteInto(view) {
+  let text = null;
+  try { text = await navigator.clipboard.readText(); } catch (_) { /* ask instead */ }
+  if (text === null) text = await ask('Paste here, then press OK', { okLabel: 'Send' });
+  if (text) view.term.paste(text);
+  view.term.focus();
+}
+
+function hideSelBar() {
+  $('#selbar').hidden = true;
+}
+
+// Show the Copy / Paste bar next to the finger (x, y in page coordinates).
+function showSelBar(view, x, y) {
+  const bar = $('#selbar');
+  bar.querySelector('[data-sel=copy]').hidden = !view.term.hasSelection();
+  bar.hidden = false;
+  const box = $('#terms').getBoundingClientRect();
+  const w = bar.offsetWidth, h = bar.offsetHeight;
+  const left = Math.max(4, Math.min(box.width - w - 4, x - box.left - w / 2));
+  let top = y - box.top - h - 28;          // above the finger...
+  if (top < 4) top = Math.min(box.height - h - 4, y - box.top + 28); // ...or below
+  bar.style.left = `${left}px`;
+  bar.style.top = `${top}px`;
+}
+
+$('#selbar').addEventListener('pointerdown', (ev) => ev.preventDefault()); // keep the keyboard up
+$('#selbar').addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button');
+  const view = state.open.get(state.current);
+  if (!btn || !view) return;
+  const act = btn.dataset.sel;
+  if (act === 'all') {
+    view.term.selectAll();
+    btn.parentElement.querySelector('[data-sel=copy]').hidden = false;
+    return;
+  }
+  hideSelBar();
+  if (act === 'copy') {
+    await copySelection(view);
+    view.term.clearSelection();
+  } else if (act === 'paste') {
+    view.term.clearSelection();
+    await pasteInto(view);
+  } else if (act === 'menu') {
+    view.term.clearSelection();
+    $('#more').click();
+  }
+});
+
 // ───────────── terminal views ─────────────
 
 function send(view, bytes) {
@@ -145,6 +234,7 @@ function setMod(name, on) {
 // Typed text, with the sticky Ctrl / Alt keys of the key bar applied.
 function typed(view, text) {
   if (view.stopRoll) view.stopRoll();
+  hideSelBar();
   if (state.ctrl && text.length === 1) {
     const c = text.toUpperCase().charCodeAt(0);
     if (c >= 64 && c <= 95) text = String.fromCharCode(c - 64);
@@ -184,6 +274,27 @@ function createView(id) {
     send(view, frame);
   });
   term.onResize(() => sendSize(view));
+  // Windows-style keys: Ctrl+C copies when something is selected (otherwise
+  // it interrupts, as always), Ctrl+V pastes. Ctrl+Shift+C / V work too.
+  term.attachCustomKeyEventHandler((ev) => {
+    if (ev.type !== 'keydown' || !ev.ctrlKey || ev.altKey || ev.metaKey) return true;
+    const key = ev.key.toLowerCase();
+    if (key === 'c' && (term.hasSelection() || ev.shiftKey)) {
+      ev.preventDefault();
+      copySelection(view).then(() => term.clearSelection());
+      return false;
+    }
+    if (key === 'v') return false; // the browser's own paste then lands in the terminal
+    return true;
+  });
+  // Selecting with the mouse copies, as in PuTTY.
+  el.addEventListener('pointerdown', (ev) => { view.pointer = ev.pointerType; }, true);
+  let selTimer = 0;
+  term.onSelectionChange(() => {
+    clearTimeout(selTimer);
+    if (view.pointer !== 'mouse' || !term.hasSelection()) return;
+    selTimer = setTimeout(() => { if (term.hasSelection()) copySelection(view); }, 300);
+  });
   touchScroll(view);
   state.open.set(id, view);
   return view;
@@ -213,6 +324,33 @@ function touchScroll(view) {
     }
   };
   view.stopRoll = () => cancelAnimationFrame(spin); // a flick still rolling
+  let spot = { x: 0, y: 0 }, anchor = null;
+  // The character cell under a point of the page (row counted in the history).
+  const cellAt = (x, y) => {
+    const box = el.querySelector('.xterm-screen').getBoundingClientRect();
+    const clamp = (v, max) => Math.max(0, Math.min(max, v));
+    return {
+      col: clamp(Math.floor((x - box.left) / (box.width / term.cols)), term.cols - 1),
+      row: clamp(Math.floor((y - box.top) / (box.height / term.rows)), term.rows - 1) + term.buffer.active.viewportY,
+    };
+  };
+  // The run of non-blank characters around a cell.
+  const wordAt = (cell) => {
+    const line = term.buffer.active.getLine(cell.row);
+    const text = line ? line.translateToString(false) : '';
+    const blank = (i) => i < 0 || i >= text.length || /\s/.test(text[i]);
+    let from = cell.col, to = cell.col;
+    if (!blank(cell.col)) {
+      while (!blank(from - 1)) from--;
+      while (!blank(to + 1)) to++;
+    }
+    return { from: { col: from, row: cell.row }, to: { col: to, row: cell.row }, empty: blank(cell.col) };
+  };
+  const selectBetween = (a, b) => {
+    const before = (p, q) => p.row < q.row || (p.row === q.row && p.col <= q.col);
+    const [s, e] = before(a, b) ? [a, b] : [b, a];
+    term.select(s.col, s.row, (e.row - s.row) * term.cols + (e.col - s.col) + 1);
+  };
   const opts = { capture: true, passive: false };
   let pinch = null, press = 0, pressed = false;
   const spread = (ev) => Math.hypot(
@@ -229,14 +367,19 @@ function touchScroll(view) {
     }
     if (ev.touches.length !== 1) return;
     pinch = null;
-    // A finger held still opens the menu (copy, paste, ...).
+    const t = ev.touches[0];
+    hideSelBar();
+    term.clearSelection();
+    spot = { x: t.clientX, y: t.clientY };
+    // A finger held still selects the word under it; moving on extends the
+    // selection, lifting copies it and shows Copy / Paste.
     press = setTimeout(() => {
       if (dragging) return;
       pressed = true;
       if (navigator.vibrate) navigator.vibrate(15);
-      $('#more').click();
-    }, 550);
-    const t = ev.touches[0];
+      anchor = wordAt(cellAt(spot.x, spot.y));
+      selectBetween(anchor.from, anchor.to);
+    }, 500);
     lastY = t.clientY; lastT = ev.timeStamp; rest = 0; speed = 0; dragging = false;
     const box = el.getBoundingClientRect();
     at = {
@@ -253,6 +396,16 @@ function touchScroll(view) {
       return;
     }
     if (ev.touches.length !== 1 || pinch) return;
+    if (pressed) {
+      // Selecting: stretch from the word first touched to where the finger is.
+      ev.preventDefault();
+      ev.stopPropagation();
+      spot = { x: ev.touches[0].clientX, y: ev.touches[0].clientY };
+      const here = cellAt(spot.x, spot.y);
+      const forward = here.row > anchor.from.row || (here.row === anchor.from.row && here.col >= anchor.from.col);
+      selectBetween(forward ? anchor.from : anchor.to, here);
+      return;
+    }
     const y = ev.touches[0].clientY;
     const dy = y - lastY;
     if (!dragging && Math.abs(dy) < 6) return; // still a tap
@@ -271,7 +424,14 @@ function touchScroll(view) {
     if (!dragging && !pressed) return; // a plain tap: the terminal takes the focus
     ev.preventDefault();
     ev.stopPropagation();
-    if (pinch || pressed) {
+    if (pressed) {
+      // Selection made: copy it right away and offer Copy / Paste.
+      if (anchor && anchor.empty && term.getSelection().trim() === '') term.clearSelection();
+      else copySelection(view);
+      showSelBar(view, spot.x, spot.y);
+      return;
+    }
+    if (pinch) {
       if (ev.touches.length === 0) pinch = null;
       return;
     }
@@ -432,6 +592,7 @@ function closeView(id, gone) {
     state.current = null;
     showOverlay(null);
     $('#bottom').hidden = true;
+    hideSelBar();
     const next = [...state.open.keys()].pop();
     if (next) show(next);
   }
@@ -444,6 +605,7 @@ function show(id) {
   for (const v of state.open.values()) v.el.hidden = v !== view;
   state.current = id;
   showOverlay(view.blocked);
+  hideSelBar();
   renderChips();
   layout();
   showBottomButton();
@@ -786,10 +948,7 @@ $('#menu').addEventListener('click', async (ev) => {
       try { await navigator.clipboard.writeText(text); copied = true; } catch (_) { /* shown below */ }
       await ask(copied ? 'Screen text (copied)' : 'Screen text - select and copy', { readonlyText: text });
     } else if (act === 'paste') {
-      let text = null;
-      try { text = await navigator.clipboard.readText(); } catch (_) { /* ask instead */ }
-      if (text === null) text = await ask('Paste here, then press OK', { okLabel: 'Send' });
-      if (text) view.term.paste(text);
+      await pasteInto(view);
     } else if (act === 'logout') {
       await api('/api/logout', {});
       showLogin();

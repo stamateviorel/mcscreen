@@ -1,6 +1,6 @@
 [package]
 name = "mcscreen"
-version = "0.7.3"
+version = "0.7.4"
 edition = "2021"
 description = "Midnight Commander-style TUI for managing GNU screen sessions"
 license = "MIT"

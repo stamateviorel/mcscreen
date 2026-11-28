@@ -161,7 +161,14 @@ In the page:
 - The page title shows the open session and the programs in its tabs, so
   browser tabs are easy to tell apart.
 - **Pinch** with two fingers to make the text bigger or smaller.
-- **Hold a finger** on the terminal to open the menu (copy, paste, ...).
+- **Copy and paste by touch:** hold a finger on a word to select it, keep
+  dragging to select more; lifting the finger copies it and shows a small bar
+  with Copy, Paste and Select all. Holding on empty space offers Paste.
+- **Copy and paste with mouse and keyboard:** selecting with the mouse copies
+  (as in PuTTY); `Ctrl+C` copies when something is selected and interrupts
+  otherwise; `Ctrl+V` pastes (`Ctrl+Shift+C` / `Ctrl+Shift+V` work too). To
+  send a real `Ctrl+V` to a program, use the `Ctrl` key of the bottom row.
+  If a program inside uses the mouse itself, hold `Shift` while selecting.
 - Bottom row: `⌨` shows or hides the phone's keyboard, `Fn` swaps the row to
   F1-F12, Ins and Del. Keys repeat while held. Ctrl and Alt apply to the next
   key you type.
@@ -217,8 +224,8 @@ certificate - phones that already trust the authority need to do nothing.
 
 Limits: the page remembers output from the moment a session is opened in it
 (older history is in screen's copy mode, `Ctrl-a Esc`), full-screen programs
-such as vim leave their redraws in that history, and text cannot be selected
-by touch (use "Copy screen text" from the menu).
+such as vim leave their redraws in that history. The browser asks once for
+permission to read the clipboard the first time you paste.
 
 ## Troubleshooting
 

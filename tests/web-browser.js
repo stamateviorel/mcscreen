@@ -232,11 +232,68 @@ const current = (page) => page.evaluate(() => state.current);
   await hold('touchEnd', []);
   await sleep(300);
   check('pinching in makes it smaller again', (await page.evaluate(() => state.font)) === fontBefore);
-  await hold('touchStart', [{ x: 200, y: 350, id: 1 }]);
-  await sleep(800);
+  // ── copy and paste by touch ──
+  await type(page, 'clear; echo COPYME-123 and more words');
+  await waitText(page, 'COPYME-123 and');
+  // Page position of a piece of text on the terminal (its last occurrence).
+  const where = (needle, offset = 2) => page.evaluate(([needle, offset]) => {
+    const t = state.open.get(state.current).term;
+    const b = t.buffer.active;
+    const box = document.querySelector('.term:not([hidden]) .xterm-screen').getBoundingClientRect();
+    for (let y = t.rows - 1; y >= 0; y--) {
+      const x = b.getLine(b.viewportY + y).translateToString(false).lastIndexOf(needle);
+      if (x >= 0) return { x: box.left + (x + offset + 0.5) * (box.width / t.cols), y: box.top + (y + 0.5) * (box.height / t.rows) };
+    }
+    return null;
+  }, [needle, offset]);
+  const selection = () => page.evaluate(() => state.open.get(state.current).term.getSelection());
+  const clip = () => page.evaluate(() => navigator.clipboard.readText());
+  await page.evaluate(() => navigator.clipboard.writeText('nothing yet'));
+  let at = await where('COPYME-123 and');
+  await hold('touchStart', [{ x: at.x, y: at.y, id: 1 }]);
+  await sleep(750);
+  check('holding a finger on a word selects it', (await selection()) === 'COPYME-123', await selection());
   await hold('touchEnd', []);
-  check('holding a finger on the terminal opens the menu', await waitFor(() => page.locator('#menu').isVisible(), 2000));
+  await sleep(300);
+  check('lifting the finger copies it', (await clip()) === 'COPYME-123', await clip());
+  check('and shows Copy / Paste next to it', await page.locator('#selbar').isVisible() && await page.locator('#selbar [data-sel=copy]').isVisible());
+  await page.screenshot({ path: `${SHOTS}/9-selection.png` });
+  const end = await where('more words', 5);
+  await hold('touchStart', [{ x: at.x, y: at.y, id: 1 }]);
+  await sleep(750);
+  for (let i = 1; i <= 5; i++) { await hold('touchMove', [{ x: at.x + ((end.x - at.x) * i) / 5, y: at.y + ((end.y - at.y) * i) / 5, id: 1 }]); await sleep(20); }
+  check('dragging on extends the selection', (await selection()) === 'COPYME-123 and more w', await selection());
+  await hold('touchEnd', []);
+  await sleep(300);
+  check('the longer text is copied', (await clip()) === 'COPYME-123 and more w', await clip());
+  check('the session did not scroll or get typed into meanwhile', !(await text(page)).includes('COPYME-123 and more wordsCOPY'));
+  // Paste from the bar.
+  await page.evaluate(() => navigator.clipboard.writeText('echo bar-paste-$((6+6))'));
+  await page.locator('#selbar [data-sel=paste]').tap();
+  await waitText(page, 'echo bar-paste-');
+  await page.keyboard.press('Enter');
+  check('Paste in the bar pastes', await waitText(page, 'bar-paste-12'));
+  check('the bar goes away and the selection is cleared', !(await page.locator('#selbar').isVisible()) && (await selection()) === '');
+  // Holding on empty space offers Paste (nothing to copy).
+  await hold('touchStart', [{ x: 300, y: 560, id: 1 }]);
+  await sleep(750);
+  await hold('touchEnd', []);
+  await sleep(300);
+  check('holding on empty space offers Paste only', await page.locator('#selbar [data-sel=paste]').isVisible() && !(await page.locator('#selbar [data-sel=copy]').isVisible()));
+  await page.locator('#selbar [data-sel=all]').tap();
+  check('Select all selects the whole output', (await selection()).includes('bar-paste-12') && (await selection()).includes('COPYME-123'));
+  await page.locator('#selbar [data-sel=copy]').tap();
+  await sleep(300);
+  check('and Copy copies it', (await clip()).includes('bar-paste-12') && (await clip()).includes('COPYME-123'));
+  await hold('touchStart', [{ x: 300, y: 560, id: 1 }]);
+  await sleep(750);
+  await hold('touchEnd', []);
+  await page.locator('#selbar [data-sel=menu]').tap();
+  check('the bar also leads to the menu', await waitFor(() => page.locator('#menu').isVisible(), 2000));
   await page.locator('#menu [data-act=dismiss]').tap();
+  await swipe(250, 400);
+  check('a swipe still scrolls and does not select', (await selection()) === '' && !(await page.locator('#selbar').isVisible()));
+  await page.locator('#bottom').tap().catch(() => {});
   await page.locator('.term:not([hidden])').tap({ position: { x: 150, y: 200 } });
   check('a plain tap focuses the terminal', await page.evaluate(() => document.activeElement.classList.contains('xterm-helper-textarea')));
   await type(page, 'clear; echo first-tab-mark');
@@ -327,6 +384,59 @@ const current = (page) => page.evaluate(() => state.current);
   await page.locator('#menu [data-act=kill]').tap();
   await page.tap('#ask-ok');
   check('kill removes the session', await waitFor(async () => (await chip(page, 'renamed').count()) === 0 && !/\.renamed\s/.test(screenLs())));
+
+  // ── copy and paste with mouse and keyboard (Windows style) ──
+  {
+    const dctx = await browser.newContext({ viewport: { width: 1100, height: 700 }, ignoreHTTPSErrors: true, permissions: ['clipboard-read', 'clipboard-write'] });
+    const d = await dctx.newPage();
+    const derr = [];
+    d.on('pageerror', (e) => derr.push(e.message));
+    await d.goto(URL);
+    await d.fill('#password', PASSWORD);
+    await d.click('#login button');
+    await waitFor(() => d.locator('#app').isVisible());
+    await execSync('screen -dmS desk');
+    await waitFor(async () => (await chip(d, 'desk').count()) === 1);
+    await chip(d, 'desk').click();
+    await sleep(900);
+    await type(d, 'clear; echo MOUSE-SELECT-77 tail');
+    await waitText(d, 'MOUSE-SELECT-77 tail');
+    const pos = (needle, offset) => d.evaluate(([needle, offset]) => {
+      const t = state.open.get(state.current).term; const b = t.buffer.active;
+      const box = document.querySelector('.term:not([hidden]) .xterm-screen').getBoundingClientRect();
+      for (let y = t.rows - 1; y >= 0; y--) {
+        const x = b.getLine(b.viewportY + y).translateToString(false).lastIndexOf(needle);
+        if (x >= 0) return { x: box.left + (x + offset) * (box.width / t.cols), y: box.top + (y + 0.5) * (box.height / t.rows) };
+      }
+    }, [needle, offset]);
+    await d.evaluate(() => navigator.clipboard.writeText('old'));
+    const a = await pos('MOUSE-SELECT-77 tail', 0.1), b2 = await pos('MOUSE-SELECT-77 tail', 14.9);
+    await d.mouse.move(a.x, a.y); await d.mouse.down(); await d.mouse.move((a.x + b2.x) / 2, a.y, { steps: 4 }); await d.mouse.move(b2.x, b2.y, { steps: 4 }); await d.mouse.up();
+    check('desktop: dragging the mouse selects', (await d.evaluate(() => state.open.get(state.current).term.getSelection())) === 'MOUSE-SELECT-77');
+    check('desktop: selecting copies', await waitFor(async () => (await d.evaluate(() => navigator.clipboard.readText())) === 'MOUSE-SELECT-77', 3000));
+    await d.evaluate(() => navigator.clipboard.writeText('old'));
+    await type(d, 'sleep 300');
+    await sleep(300);
+    await d.mouse.move(a.x, a.y); await d.mouse.down(); await d.mouse.move(b2.x, b2.y, { steps: 6 }); await d.mouse.up();
+    await sleep(500);
+    await d.evaluate(() => navigator.clipboard.writeText('old'));
+    await d.keyboard.press('Control+c');
+    check('desktop: Ctrl+C with a selection copies', await waitFor(async () => (await d.evaluate(() => navigator.clipboard.readText())) === 'MOUSE-SELECT-77', 3000));
+    await d.keyboard.type('echo not-interrupted'); await d.keyboard.press('Enter');
+    await sleep(500);
+    check('...and does not interrupt the running program', !(await text(d)).includes('^C'));
+    await d.keyboard.press('Control+c');
+    check('desktop: Ctrl+C without a selection interrupts as usual', await waitText(d, '^C', 3000));
+    await d.evaluate(() => navigator.clipboard.writeText('echo ctrl-v-$((7+7))'));
+    await d.keyboard.press('Control+v');
+    await waitText(d, 'echo ctrl-v-');
+    await d.keyboard.press('Enter');
+    check('desktop: Ctrl+V pastes', await waitText(d, 'ctrl-v-14'));
+    check('desktop: no JavaScript errors', derr.length === 0, JSON.stringify(derr));
+    await d.evaluate(() => api('/api/kill', { id: state.current }));
+    await dctx.close();
+    await waitFor(async () => (await chip(page, 'desk').count()) === 0);
+  }
 
   // ── on-screen keyboard: the page shrinks, the session follows ──
   await chip(page, 'aa').tap();

@@ -36,6 +36,13 @@
       <button id="empty-new" type="button">New session</button>
     </div>
     <button id="bottom" type="button" hidden aria-label="Back to the newest output" title="Back to the newest output">&#8595;</button>
+    <div id="selbar" hidden role="toolbar" aria-label="Selection">
+      <button type="button" data-sel="copy">Copy</button>
+      <button type="button" data-sel="paste">Paste</button>
+      <button type="button" data-sel="all">Select all</button>
+      <button type="button" data-sel="menu" aria-label="Menu">&#8942;</button>
+    </div>
+    <div id="toast" role="status" hidden></div>
     <div id="overlay" hidden>
       <p id="overlay-text"></p>
       <button id="overlay-btn" type="button"></button>
