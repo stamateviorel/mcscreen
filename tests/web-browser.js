@@ -395,6 +395,24 @@ const current = (page) => page.evaluate(() => state.current);
   check('service worker registered and app files cached', sw);
   const manifest = await page.evaluate(async () => (await fetch(document.querySelector('link[rel=manifest]').href)).json());
   check('manifest: standalone app with icons', manifest.display === 'standalone' && manifest.icons.length >= 2 && manifest.start_url === '/');
+  await page.tap('#more');
+  const hint = await page.textContent('#install-info');
+  check('with a trusted certificate the menu explains how to install', /Install app|Add to Home/.test(hint) && !/does not trust/.test(hint) && !(await page.locator('#cert-link').isVisible()), hint);
+  await page.locator('#menu [data-act=dismiss]').tap();
+  // A device that has not installed the certificate (the warning was clicked through).
+  const plain = await chromium.launch();
+  const pctx = await plain.newContext({ ...phone, permissions: [] });
+  const ppage = await pctx.newPage();
+  await ppage.goto(URL);
+  await ppage.fill('#password', PASSWORD);
+  await ppage.tap('#login button');
+  await waitFor(() => ppage.locator('#app').isVisible());
+  await sleep(1500);
+  await ppage.tap('#more');
+  const why = await ppage.textContent('#install-info');
+  check('without it the menu says so and offers the certificate', /does not trust/.test(why) && await ppage.locator('#cert-link').isVisible(), why);
+  check('the page itself still works without it', (await ppage.locator('#chips .chip').count()) >= 1);
+  await plain.close();
   await page.reload();
   check('reload stays signed in and lists sessions', await waitFor(async () => (await page.locator('#chips .chip').count()) >= 2));
 

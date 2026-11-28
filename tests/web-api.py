@@ -146,7 +146,11 @@ check("service worker carries the version", r.status == 200 and "__VERSION__" no
 r, data = req("GET", "/icon-512.png", raw=True)
 check("icon is a PNG", data[:4] == b"\x89PNG" and r.getheader("Content-Type") == "image/png")
 r, body = req("GET", "/cert")
-check("certificate can be downloaded", r.status == 200 and "BEGIN CERTIFICATE" in body and "PRIVATE" not in body)
+check("authority certificate can be downloaded (and only that)", r.status == 200 and body.count("BEGIN CERTIFICATE") == 1
+      and "PRIVATE" not in body and body.strip() == open(CA).read().strip())
+for secret in ("/web-ca-key.pem", "/web-key.pem", "/web"):
+    r, _ = req("GET", secret)
+    check(f"{secret} is not served", r.status == 404)
 r, _ = req("GET", "/../../etc/passwd")
 check("unknown paths give 404", r.status == 404)
 r, _ = req("GET", "/web-key.pem")

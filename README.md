@@ -170,16 +170,28 @@ In the page:
   the menu), and the other place says so and offers "Take it back".
 - It reconnects by itself after the phone slept or the network changed.
 
-**Install as an app (PWA).** The certificate is self-signed, so the browser
-warns once; accept it and the page works. To *install* it ("Add to home
-screen", full screen, own icon) the phone has to trust the certificate:
-open `https://<address>:8022/cert` (also in the `⋮` menu), then on Android
-*Settings > Security > Encryption & credentials > Install a certificate > CA
-certificate*; on iPhone install the downloaded profile and switch it on under
-*Settings > General > About > Certificate Trust Settings*. The certificate
-lists the server's host name and addresses at the time it was made - if you
-reach the server under another name (for example a VPN address added later),
-run `mcscreen --web cert <that name or address>` and install the new one.
+**Install as an app (PWA).** mcscreen makes its own small certificate
+authority and a server certificate signed by it. Until a phone trusts that
+authority the browser warns once; accept it and the page works, but it cannot
+be *installed* ("Add to home screen", full screen, own icon). To install:
+
+1. On the phone open `https://<address>:8022/cert` (also offered in the `⋮`
+   menu) - it downloads `mcscreen-ca.crt`.
+2. Android: *Settings > Security > Encryption & credentials > Install a
+   certificate > **CA certificate*** and pick the file. (Not "VPN & app user
+   certificate" - that kind is not used for web pages.)
+   iPhone: install the downloaded profile, then switch it on under *Settings >
+   General > About > Certificate Trust Settings*.
+3. Close the browser completely, open it again and load the page: the address
+   bar must show a lock without a warning.
+4. Open the `⋮` menu: it now shows **Install as app** (or tells you which
+   entry of the browser's own menu to use). If something is still missing,
+   the same place says what.
+
+The server certificate lists the server's host name and addresses at the time
+it was made. If you reach the server under another name or address, add it:
+`mcscreen --web cert <name or address>`. That only renews the server
+certificate - phones that already trust the authority need to do nothing.
 
 **Security.** A web terminal is a login to your server, so:
 

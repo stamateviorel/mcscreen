@@ -17,7 +17,7 @@ export BIN=${BIN:-$HERE/../target/release/mcscreen}
 PORT=${PORT:-18022}
 mkdir -p "$S/s" "$S/home" "$S/shots"; chmod 700 "$S/s"; cd "$S"
 export SCREENDIR="$S/s" HOME="$S/home"; unset STY XDG_CONFIG_HOME SCREENRC
-CERT="$HOME/.config/mcscreen/web-cert.pem"
+CERT="$HOME/.config/mcscreen/web-ca.pem"
 allquit(){ for s in $(screen -ls | grep -o "[0-9]*\.[A-Za-z0-9_-]*"); do screen -S "$s" -X quit; done
            SECONDS=0; while screen -ls | grep -q "^[[:space:]]*[0-9]*\."; do [ $SECONDS -gt 5 ] && break; done; }
 serve(){ ( "$BIN" --web run > server.log 2>&1 & echo $! > server.pid )

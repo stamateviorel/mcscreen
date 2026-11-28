@@ -664,9 +664,48 @@ $('#more').addEventListener('click', () => {
     b.hidden = needs && !has;
   }
   $('#multi').checked = state.multi;
-  $('#cert-link').hidden = location.protocol !== 'https:';
+  showInstallState();
   $('#menu').showModal();
 });
+
+// ───────────── install as an app ─────────────
+
+const install = { prompt: null, swError: null };
+window.addEventListener('beforeinstallprompt', (ev) => {
+  ev.preventDefault(); // offered from the menu instead of a banner
+  install.prompt = ev;
+});
+window.addEventListener('appinstalled', () => { install.prompt = null; });
+
+// Say in the menu whether the page can be installed, and if not, what is missing.
+function showInstallState() {
+  const info = $('#install-info');
+  const btn = $('#install-btn');
+  const cert = $('#cert-link');
+  const installed = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  const https = location.protocol === 'https:';
+  btn.hidden = true;
+  cert.hidden = true;
+  info.textContent = '';
+  if (installed) return;
+  if (!https) {
+    info.textContent = 'Installing as an app needs HTTPS (mcscreen --web on without --no-tls).';
+  } else if (install.swError || !window.isSecureContext) {
+    cert.hidden = false;
+    info.textContent = 'Not installable yet: this device does not trust the server\'s certificate.\n'
+      + '1. Download the certificate below.\n'
+      + '2. Install it in the phone\'s settings as a "CA certificate" '
+      + '(Android: Security > Encryption & credentials > Install a certificate > CA certificate).\n'
+      + '3. Close the browser completely, open it again and reload this page - '
+      + 'the address bar must show a lock without a warning.';
+  } else if (install.prompt) {
+    btn.hidden = false;
+  } else if (/iPhone|iPad|iPod/.test(navigator.userAgent)) {
+    info.textContent = 'To install: in Safari tap Share, then "Add to Home Screen".';
+  } else {
+    info.textContent = 'To install: open the browser\'s own menu and choose "Install app" or "Add to Home screen".';
+  }
+}
 
 $('#multi').addEventListener('change', (ev) => {
   state.multi = ev.target.checked;
@@ -701,6 +740,13 @@ $('#menu').addEventListener('click', async (ev) => {
   const act = btn.dataset.act;
   const id = state.current;
   const view = state.open.get(id);
+  if (act === 'install') {
+    const prompt = install.prompt;
+    install.prompt = null;
+    $('#menu').close();
+    if (prompt) prompt.prompt();
+    return;
+  }
   if (act === 'smaller') return setFont(state.font - 1);
   if (act === 'bigger') return setFont(state.font + 1);
   $('#menu').close();
@@ -768,7 +814,7 @@ async function startApp() {
 (async () => {
   if ('serviceWorker' in navigator) {
     // Fails on a certificate the device does not trust; the page works anyway.
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    navigator.serviceWorker.register('/sw.js').catch((e) => { install.swError = e; });
   }
   try {
     const me = await fetch('/api/me');

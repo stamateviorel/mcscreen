@@ -635,12 +635,12 @@ fn route(server: &Server, conn: &mut Conn, req: &Request, peer: SocketAddr) -> i
             }
         }
         // The certificate is public; phones download it here to trust it.
-        ("GET", "/cert") => match fs::read(cert_path()) {
+        ("GET", "/cert") => match fs::read(ca_path()).or_else(|_| fs::read(cert_path())) {
             Ok(pem) if server.cfg.tls => respond(
                 conn,
                 "200 OK",
                 "application/x-x509-ca-cert",
-                "Content-Disposition: attachment; filename=\"mcscreen.crt\"\r\n",
+                "Content-Disposition: attachment; filename=\"mcscreen-ca.crt\"\r\n",
                 &pem,
             ),
             _ => respond(conn, "404 Not Found", "text/plain", "", b"no certificate\n"),
@@ -985,10 +985,38 @@ fn local_addresses() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Create a self-signed certificate with the `openssl` program. It names this
-/// machine's host name and addresses plus `extra` (names or addresses), and
-/// may be installed on a phone as a trusted certificate.
-fn make_cert(extra: &[String]) -> Result<Vec<String>, String> {
+fn ca_path() -> PathBuf {
+    dir().join("web-ca.pem")
+}
+
+fn ca_key_path() -> PathBuf {
+    dir().join("web-ca-key.pem")
+}
+
+fn openssl(args: &[&str]) -> Result<(), String> {
+    let out = Command::new("openssl").args(args).stdin(Stdio::null()).output().map_err(|e| {
+        format!(
+            "cannot run openssl ({e}). Install it (e.g. sudo apt install openssl) or use:  mcscreen --web on --no-tls"
+        )
+    })?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("openssl failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// Create the certificates with the `openssl` program, the usual way:
+///
+/// * a private certificate authority (made once, valid 10 years) - this is
+///   what a phone installs to trust the page, served at /cert;
+/// * the server's own certificate, signed by it, naming this machine's host
+///   name and addresses plus `extra`. It can be made anew at any time (new
+///   address, expiry) without touching the phones again.
+///
+/// Returns the names in the server certificate and whether a new authority
+/// was created.
+fn make_cert(extra: &[String]) -> Result<(Vec<String>, bool), String> {
     let host = hostname();
     let mut names: Vec<String> = vec!["localhost".into(), "127.0.0.1".into()];
     if !host.is_empty() {
@@ -1008,29 +1036,73 @@ fn make_cert(extra: &[String]) -> Result<Vec<String>, String> {
         .map(|n| if n.parse::<IpAddr>().is_ok() { format!("IP:{n}") } else { format!("DNS:{n}") })
         .collect();
     fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
-    let key_tmp = key_path().with_extension("tmp");
-    write_private(&key_tmp, b"").map_err(|e| e.to_string())?;
-    let out = Command::new("openssl")
-        .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"])
-        .args(["-days", "820", "-subj", &format!("/CN=mcscreen {host}")])
-        .args(["-addext", &format!("subjectAltName={}", san.join(","))])
-        .args(["-addext", "basicConstraints=critical,CA:TRUE"])
-        .args(["-addext", "keyUsage=critical,digitalSignature,keyCertSign"])
-        .args(["-addext", "extendedKeyUsage=serverAuth"])
-        .arg("-keyout")
-        .arg(&key_tmp)
-        .arg("-out")
-        .arg(cert_path())
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run openssl ({e}). Install it (e.g. sudo apt install openssl) or use:  mcscreen --web on --no-tls"))?;
-    if !out.status.success() {
-        let _ = fs::remove_file(&key_tmp);
-        return Err(format!("openssl failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    let text = |p: &Path| p.to_string_lossy().into_owned();
+    let tmp = |name: &str| dir().join(format!("web-{name}.tmp"));
+    let private = |p: &Path| write_private(p, b"").map_err(|e| e.to_string());
+    let curve = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"];
+
+    // 1. The authority, unless there is one already.
+    let new_ca = !(ca_path().exists() && ca_key_path().exists());
+    if new_ca {
+        let key = tmp("ca-key");
+        private(&key)?;
+        let mut args = vec!["req", "-x509"];
+        args.extend(curve);
+        let subject = format!("/O=mcscreen/CN=mcscreen private CA ({host})");
+        let (key_s, ca_s) = (text(&key), text(&ca_path()));
+        args.extend(["-days", "3650", "-subj", &subject]);
+        args.extend(["-addext", "basicConstraints=critical,CA:TRUE,pathlen:0"]);
+        args.extend(["-addext", "keyUsage=critical,keyCertSign,cRLSign"]);
+        args.extend(["-keyout", &key_s, "-out", &ca_s]);
+        openssl(&args).inspect_err(|_| {
+            let _ = fs::remove_file(&key);
+        })?;
+        let _ = fs::set_permissions(&key, fs::Permissions::from_mode(0o600));
+        fs::rename(&key, ca_key_path()).map_err(|e| e.to_string())?;
     }
-    let _ = fs::set_permissions(&key_tmp, fs::Permissions::from_mode(0o600));
-    fs::rename(&key_tmp, key_path()).map_err(|e| e.to_string())?;
-    Ok(names)
+
+    // 2. The server certificate, signed by the authority.
+    let (key, csr, ext, leaf) = (tmp("key"), tmp("csr"), tmp("ext"), tmp("leaf"));
+    let cleanup = || {
+        for f in [&key, &csr, &ext, &leaf] {
+            let _ = fs::remove_file(f);
+        }
+    };
+    private(&key)?;
+    let made = (|| {
+        let subject = format!("/O=mcscreen/CN={}", if host.is_empty() { "mcscreen" } else { &host });
+        let (key_s, csr_s) = (text(&key), text(&csr));
+        let mut args = vec!["req", "-new"];
+        args.extend(curve);
+        args.extend(["-subj", &subject, "-keyout", &key_s, "-out", &csr_s]);
+        openssl(&args)?;
+        fs::write(
+            &ext,
+            format!(
+                "subjectAltName={}\nbasicConstraints=critical,CA:FALSE\n\
+                 keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n\
+                 subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n",
+                san.join(",")
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        let serial = format!("0x{}", hex(&random_bytes(16).map_err(|e| e.to_string())?));
+        let (ca_s, ca_key_s, ext_s, leaf_s) =
+            (text(&ca_path()), text(&ca_key_path()), text(&ext), text(&leaf));
+        // 820 days: phones refuse server certificates valid for longer than 825.
+        openssl(&[
+            "x509", "-req", "-in", &csr_s, "-CA", &ca_s, "-CAkey", &ca_key_s, "-set_serial", &serial,
+            "-days", "820", "-sha256", "-extfile", &ext_s, "-out", &leaf_s,
+        ])?;
+        // What the server presents: its certificate followed by the authority's.
+        let mut chain = fs::read(&leaf).map_err(|e| e.to_string())?;
+        chain.extend(fs::read(ca_path()).map_err(|e| e.to_string())?);
+        fs::write(cert_path(), chain).map_err(|e| e.to_string())?;
+        let _ = fs::set_permissions(&key, fs::Permissions::from_mode(0o600));
+        fs::rename(&key, key_path()).map_err(|e| e.to_string())
+    })();
+    cleanup();
+    made.map(|()| (names, new_ca))
 }
 
 // ───────────────────────────── the service ─────────────────────────────
@@ -1112,10 +1184,11 @@ fn print_links(c: &WebConfig) {
     }
     if c.tls {
         println!(
-            "The browser will warn about the self-signed certificate; accept it once.\n\
+            "The browser will warn about the certificate once; accept it and the page works.\n\
              To install the page as an app, the phone must trust the certificate first:\n\
-             download it from  {scheme}://<address>:{}/cert  and install it as a\n\
-             CA certificate (Android: Settings > Security > Install a certificate).",
+             open  {scheme}://<address>:{}/cert  on the phone and install the file as a\n\
+             \"CA certificate\" (Android: Settings > Security > Encryption & credentials >\n\
+             Install a certificate > CA certificate). The page's menu then offers the install.",
             c.port
         );
     }
@@ -1168,9 +1241,9 @@ fn on(args: &[String]) -> i32 {
             }
         }
     }
-    if c.tls && !(cert_path().exists() && key_path().exists()) {
+    if c.tls && !(cert_path().exists() && key_path().exists() && ca_path().exists()) {
         match make_cert(&[]) {
-            Ok(names) => println!("Certificate created for: {}", names.join(", ")),
+            Ok((names, _)) => println!("Certificate created for: {}", names.join(", ")),
             Err(e) => {
                 eprintln!("mcscreen: {e}");
                 return 1;
@@ -1295,9 +1368,19 @@ fn password() -> i32 {
 
 fn cert(extra: &[String]) -> i32 {
     match make_cert(extra) {
-        Ok(names) => {
-            println!("New certificate created for: {}", names.join(", "));
-            println!("Devices that trusted the old certificate need the new one.");
+        Ok((names, new_ca)) => {
+            println!("New server certificate created for: {}", names.join(", "));
+            if new_ca {
+                let c = load_config();
+                println!(
+                    "A new certificate authority was created too. Each phone has to install it once:\n\
+                     open  https://<address>:{}/cert  on the phone and install it as a CA certificate\n\
+                     (and remove the old 'mcscreen' certificate there, if you installed one).",
+                    c.port
+                );
+            } else {
+                println!("Phones that already trust mcscreen's certificate need to do nothing.");
+            }
             restart_if_running();
             0
         }
