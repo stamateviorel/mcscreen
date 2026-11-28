@@ -1,0 +1,56 @@
+name: CI
+
+# Every push: test and build all binaries, and run each one (ARM under
+# emulation). Pushing a tag like v1.2.3 additionally publishes a release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,armv7-unknown-linux-musleabihf,arm-unknown-linux-musleabihf
+
+      - name: Unit tests
+        run: cargo test --release
+
+      - name: Build release binaries
+        run: ./build-release.sh
+
+      - name: Run every binary (ARM under emulation)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user
+          dist/mcscreen-x86_64-linux --version
+          qemu-aarch64 dist/mcscreen-aarch64-linux --version
+          qemu-arm dist/mcscreen-armv7-linux --version
+          qemu-arm -cpu arm1176 dist/mcscreen-armv6-linux --version
+          qemu-aarch64 dist/mcscreen-aarch64-linux --help > /dev/null
+
+      - name: Installer syntax
+        run: bash -n install.sh
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if [ "v$version" != "$tag" ]; then
+            echo "Tag $tag does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+          cat dist/SHA256SUMS
+          gh release create "$tag" dist/mcscreen-*-linux dist/SHA256SUMS \
+            --title "mcscreen $version" --generate-notes

@@ -3,8 +3,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/stamateviorel/mcscreen/main/install.sh | bash
 #
-# It installs the mcscreen binary to ~/.local/bin and adds the top bar and
-# F-key bindings to ~/.screenrc. Safe to run again (it just updates).
+# It installs the mcscreen binary to ~/.local/bin and lets it add its bars and
+# keys to ~/.screenrc. Safe to run again (it just updates).
 set -euo pipefail
 
 REPO="stamateviorel/mcscreen"
@@ -79,6 +79,21 @@ case "$(uname -m)" in
     *)              ASSET="" ;;
 esac
 
+# Compare a downloaded binary with the release's SHA256SUMS file. Releases
+# made before checksums existed have no such file; those are accepted as is.
+verify_checksum() { # verify_checksum <asset name> <file>
+    command -v sha256sum >/dev/null 2>&1 || return 0
+    fetch "https://github.com/$REPO/releases/latest/download/SHA256SUMS" "$WORK/SHA256SUMS" 2>/dev/null || return 0
+    local expected actual
+    expected="$(awk -v a="$1" '$2 == a { print $1 }' "$WORK/SHA256SUMS")"
+    [ -n "$expected" ] || return 0
+    actual="$(sha256sum "$2" | cut -d' ' -f1)"
+    if [ "$expected" != "$actual" ]; then
+        warn "checksum mismatch for $1 - not using the download"
+        return 1
+    fi
+}
+
 # Skip the download when the newest release is already installed.
 latest=""
 if command -v curl >/dev/null 2>&1; then
@@ -97,6 +112,7 @@ if [ "$up_to_date" = 1 ]; then
 elif [ "${MCSCREEN_FROM_SOURCE:-0}" != "1" ] && [ -n "$ASSET" ]; then
     say "Downloading the ready-made mcscreen binary ($ASSET)"
     if fetch "https://github.com/$REPO/releases/latest/download/$ASSET" "$WORK/mcscreen" \
+        && verify_checksum "$ASSET" "$WORK/mcscreen" \
         && chmod +x "$WORK/mcscreen" && "$WORK/mcscreen" --version >/dev/null 2>&1; then
         got_binary=1
     else
@@ -112,13 +128,8 @@ else
     say "Installed $("$BIN" --version) to $BIN"
 fi
 
-# ── 3. ~/.screenrc (top bar + F-keys) ───────────────────────────────────────
-if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/install-screenrc.sh" ]; then
-    bash "$SRC_DIR/install-screenrc.sh"
-else
-    fetch "$RAW/install-screenrc.sh" "$WORK/install-screenrc.sh"
-    bash "$WORK/install-screenrc.sh"
-fi
+# ── 3. ~/.screenrc (bars + keys) and the settings file ──────────────────────
+"$BIN" --setup || warn "could not set up ~/.screenrc - run:  mcscreen --setup"
 
 # ── 4. make sure the command is found ───────────────────────────────────────
 case ":$PATH:" in
@@ -136,8 +147,10 @@ cat <<EOF
 
 Done. Start it with:   mcscreen
 
-  Up/Down   choose a session        F7   new session
-  Enter     open the session        F4   rename      F8  kill
-  F12       (inside a session) come back to mcscreen
+  Up/Down   choose a session        F7   new session      F1  help
+  Enter     open the session        F4   rename           F8  kill
+  Inside a session:  F3/F4 previous/next session,  F12 back to the menu
   F10 / q   quit - your sessions keep running
+
+Open the menu automatically when you log in over SSH:  mcscreen --autostart on
 EOF

@@ -1,5 +1,7 @@
 //! mcscreen - a Midnight Commander-style TUI for managing GNU screen sessions.
 
+mod setup;
+
 use std::{
     env, fs,
     io::{self, Stdout},
@@ -8,7 +10,7 @@ use std::{
     process::{Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -32,31 +34,21 @@ use ratatui::{
     Frame, Terminal,
 };
 
+use setup::config;
+
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
 const PREVIEW_LINES: usize = 15;
 const AUTO_REFRESH: Duration = Duration::from_secs(2);
 const MAX_NAME_LEN: usize = 64;
-/// Panel background. Black instead of the classic mc blue (easier on the eyes).
-const BG: Color = Color::Black;
 
-/// Keys pushed into a session when it is opened, so sessions started before
-/// ~/.screenrc was set up (or outside mcscreen) get them too.
-/// F3/F4 leave a note in the session's environment and detach; mcscreen reads
-/// the note and attaches the previous/next session straight away.
-/// Keep in sync with install-screenrc.sh.
-const SESSION_KEYS: [&str; 6] = [
-    "bindkey -k k2 screen",
-    "bindkey -k k3 eval 'setenv MCS_NAV prev' detach",
-    "bindkey -k k4 eval 'setenv MCS_NAV next' detach",
-    "bindkey -k k5 prev",
-    "bindkey -k k6 next",
-    "bindkey -k F2 eval 'setenv MCS_NAV none' detach",
-];
+fn bg() -> Color {
+    config().background
+}
 
-/// Bottom bar inside a session: the menu / shortcuts (like mc's key bar).
-const MENU_BAR: &str = "%{= ck} F12 Menu %{= kc} F3/F4 Prev/Next session   F2 New tab   \
-                        F5/F6 Prev/Next tab %=mcscreen ";
+fn accent() -> Color {
+    config().accent
+}
 
 /// Make text safe to embed in a screen status string.
 fn bar_safe(text: &str) -> String {
@@ -96,15 +88,17 @@ fn session_tabs(pid: &str) -> Vec<String> {
 /// long screen scrolls it (cutting with "...") so the current session stays
 /// visible.
 fn sessions_bar(list: &[Session], current_id: &str) -> String {
-    let mut bar = String::from("%{= kc} Sessions:%{= kw}");
+    let st = setup::bar_style(config());
+    let (normal, label, hi, bright) = (&st.normal, &st.label, &st.hi, &st.bright);
+    let mut bar = format!("{label} Sessions:{normal}");
     for s in list.iter().filter(|s| !s.status.contains("Dead")) {
         let tabs = session_tabs(&s.pid);
         let name = bar_safe(&s.name);
         if s.id == current_id {
-            bar.push_str(&format!(" %40L>%{{= ck}} {name} %{{= kw}}"));
+            bar.push_str(&format!(" %40L>{hi} {name} {normal}"));
             if tabs.len() > 1 {
                 // Live tab list of the current session, active tab in brackets.
-                bar.push_str("(%-w%{= kW}[%n %t]%{= kw}%+w)");
+                bar.push_str(&format!("(%-w{bright}[%n %t]{normal}%+w)"));
             }
         } else {
             bar.push_str(&format!("  {name}"));
@@ -152,10 +146,11 @@ fn spawn_bars(target: String) -> BarUpdater {
                 }) else {
                     continue;
                 };
-                let mut setup = vec!["eval", "hardstatus alwaysfirstline", "caption always"];
-                setup.extend(SESSION_KEYS);
-                let _ = screen_x(&s.id, &setup);
-                let _ = screen_x(&s.id, &["caption", "string", MENU_BAR]);
+                let keys = setup::session_keys(config(), true);
+                let mut cmds = vec!["eval", "hardstatus alwaysfirstline", "caption always"];
+                cmds.extend(keys.iter().map(String::as_str));
+                let _ = screen_x(&s.id, &cmds);
+                let _ = screen_x(&s.id, &["caption", "string", &setup::menu_bar(config())]);
                 id = Some(s.id.clone());
             }
             let Some(cur) = id.as_deref() else { continue };
@@ -190,31 +185,110 @@ const HELP: &str = "\
 mcscreen - Midnight Commander-style manager for GNU screen sessions
 
 USAGE:
-    mcscreen [--help | --version | --update]
+    mcscreen                     open the menu
+    mcscreen --update            install the newest version (if there is one)
+    mcscreen --autostart on|off  open the menu automatically on SSH login
+    mcscreen --setup             (re)write the ~/.screenrc block and settings
+    mcscreen --uninstall         remove mcscreen and everything it added
+    mcscreen --help | --version
 
-    mcscreen --update   download and install the newest version
-
-KEYS:
+KEYS IN THE MENU:
     Up/Down, j/k   Select session          Home/End   First / last
-    Enter, F3      Attach to the selected session
-    F7             New session (prompts for a name) and attach
+    Enter, F3      Open the selected session
+    F7             New session (asks for a name)
     F4             Rename the selected session
     F8             Kill the selected session (asks y/n)
     F2, r          Refresh the list and preview now
-    F10, q         Quit
+    /              Filter the list by name (Esc clears the filter)
+    w              Remove dead sessions from the list
+    u              Install an update when one is offered
+    F1, ?          Help
+    F10, q         Quit (sessions keep running)
     Mouse/touch    Tap a session to select it, tap it again to open it;
-                   tap the buttons in the bottom bar and in dialogs;
-                   the wheel scrolls the list
+                   tap the buttons in the bottom bar and in dialogs
 
-INSIDE A SESSION (configured in ~/.screenrc):
-    F3 / F4   previous / next session (jumps straight to it)
-    F12       back to the mcscreen menu
-    F2        new tab        F5 / F6   previous / next tab
+INSIDE A SESSION:
+    F3 / F4   previous / next session      (or Ctrl-a ,  and  Ctrl-a .)
+    F12       back to the mcscreen menu    (or Ctrl-a m)
+    F2        new tab                      (or Ctrl-a c)
+    F5 / F6   previous / next tab          (or Ctrl-a p  and  Ctrl-a n)
 
     A tab is an extra terminal inside the same session (for example one tab
     for logs and one for a shell). The top bar lists all sessions, with the tabs
-    of a session in parentheses; the bottom bar shows these keys.
+    of a session in parentheses; the bottom bar shows the keys.
+
+SETTINGS:
+    ~/.config/mcscreen/config - colours, F-keys inside sessions on/off (turn
+    them off if htop, mc etc. need the F-keys), update check on/off.
+    After changing it run:  mcscreen --setup
 ";
+
+/// Lines of the F1 help window in the menu.
+const MENU_HELP: [&str; 19] = [
+    "In this menu",
+    "  Up/Down  select        Enter  open         F7  new session",
+    "  F4  rename             F8  kill            F2  refresh",
+    "  /   filter by name     w  remove dead      F10  quit",
+    "  Tap/click works too: tap a session twice to open it.",
+    "",
+    "Inside a session",
+    "  F3 / F4   previous / next session   or  Ctrl-a ,  Ctrl-a .",
+    "  F12       back to this menu         or  Ctrl-a m",
+    "  F2        new tab                   or  Ctrl-a c",
+    "  F5 / F6   previous / next tab       or  Ctrl-a p  Ctrl-a n",
+    "",
+    "A session is a workspace that keeps running in the background.",
+    "A tab is an extra terminal inside one session.",
+    "\"Ctrl-a m\" means: press Ctrl+A, let go, then press m.",
+    "",
+    "Do programs in your sessions need the F-keys (htop, mc)?",
+    "Set  fkeys = off  in ~/.config/mcscreen/config, then",
+    "run  mcscreen --setup  - the Ctrl-a keys keep working.",
+];
+
+/// Newest released version, filled in by a background check at startup.
+static LATEST: OnceLock<String> = OnceLock::new();
+
+fn version_tuple(v: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = v.trim().trim_start_matches('v').split('.').map(|p| p.parse::<u32>().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+fn is_newer(candidate: &str, current: &str) -> bool {
+    matches!((version_tuple(candidate), version_tuple(current)), (Some(a), Some(b)) if a > b)
+}
+
+/// Ask GitHub (in the background, at most a few seconds) what the newest
+/// release is. Follows the "latest release" redirect; needs curl.
+fn spawn_update_check() {
+    if !config().update_check {
+        return;
+    }
+    thread::spawn(|| {
+        let out = Command::new("curl")
+            .args(["-fsSLI", "-o", "/dev/null", "-w", "%{url_effective}", "--max-time", "6"])
+            .arg("https://github.com/stamateviorel/mcscreen/releases/latest")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        if let Ok(out) = out {
+            let url = String::from_utf8_lossy(&out.stdout);
+            if let Some((_, tag)) = url.trim().rsplit_once("/tag/v") {
+                if version_tuple(tag).is_some() {
+                    let _ = LATEST.set(tag.to_string());
+                }
+            }
+        }
+    });
+}
+
+/// The newer version on offer, if any.
+fn update_available() -> Option<&'static str> {
+    LATEST
+        .get()
+        .map(String::as_str)
+        .filter(|v| is_newer(v, env!("CARGO_PKG_VERSION")))
+}
 
 // ───────────────────────────── screen plumbing ─────────────────────────────
 
@@ -375,11 +449,17 @@ enum InputKind {
 
 enum Mode {
     Normal,
+    Help,
+    /// Typing a name filter for the list.
+    Filter,
     Input { kind: InputKind, buf: String },
     ConfirmKill(Session),
 }
 
 struct App {
+    /// Every session; `sessions` is the part matching `filter`.
+    all: Vec<Session>,
+    filter: String,
     sessions: Vec<Session>,
     table: TableState,
     preview: Vec<String>,
@@ -416,6 +496,8 @@ fn make_tmp_dir() -> Option<PathBuf> {
 impl App {
     fn new() -> Self {
         let mut app = App {
+            all: Vec::new(),
+            filter: String::new(),
             sessions: Vec::new(),
             table: TableState::default(),
             preview: Vec::new(),
@@ -431,6 +513,9 @@ impl App {
             own_sty: env::var("STY").ok().filter(|s| !s.is_empty()),
         };
         app.refresh_list();
+        if let Some(w) = config().warnings.first() {
+            app.error(format!("{w} ({})", setup::config_path().display()));
+        }
         app
     }
 
@@ -451,12 +536,19 @@ impl App {
         let prev_pid = self.selected().map(|s| s.pid.clone());
         let prev_idx = self.table.selected().unwrap_or(0);
         match list_sessions() {
-            Ok(list) => self.sessions = list,
+            Ok(list) => self.all = list,
             Err(e) => {
-                self.sessions.clear();
+                self.all.clear();
                 self.error(e);
             }
         }
+        let needle = self.filter.to_lowercase();
+        self.sessions = self
+            .all
+            .iter()
+            .filter(|s| needle.is_empty() || s.name.to_lowercase().contains(&needle))
+            .cloned()
+            .collect();
         let idx = if self.sessions.is_empty() {
             None
         } else {
@@ -635,8 +727,9 @@ impl App {
         };
         let _ = screen_x(&cur.id, &["setenv", "MCS_NAV", "none"]);
         self.refresh_list();
+        // The whole list, not just the filtered part shown in the menu.
         let ring: Vec<&Session> = self
-            .sessions
+            .all
             .iter()
             .filter(|s| !self.is_own(s) && !s.status.contains("Dead"))
             .collect();
@@ -693,6 +786,47 @@ impl App {
         self.refresh_all();
     }
 
+    /// Remove dead sessions (leftover sockets of crashed sessions).
+    fn wipe_dead(&mut self) {
+        let dead = self.all.iter().filter(|s| s.status.contains("Dead")).count();
+        if dead == 0 {
+            self.info("No dead sessions to remove");
+            return;
+        }
+        let _ = Command::new("screen")
+            .arg("-wipe")
+            .stdin(Stdio::null())
+            .output();
+        self.refresh_all();
+        self.info(format!("Removed {dead} dead session{}", if dead == 1 { "" } else { "s" }));
+    }
+
+    /// Install the offered update; the menu then restarts into the new version.
+    fn update(&mut self, term: &mut Term) -> io::Result<()> {
+        let Some(version) = update_available() else {
+            self.info(format!("mcscreen {} is up to date", env!("CARGO_PKG_VERSION")));
+            return Ok(());
+        };
+        let Some(exe) = self.exe.clone() else {
+            self.error("Cannot find the mcscreen program file; run: mcscreen --update");
+            return Ok(());
+        };
+        match run_foreground(term, Command::new(&exe).arg("--update"))? {
+            Ok(st) if st.success() => {
+                self.info(format!("Updated to {version}"));
+                restart_if_updated(&self.exe);
+            }
+            _ => self.error("Update failed - try again later or run: mcscreen --update"),
+        }
+        Ok(())
+    }
+
+    fn set_filter(&mut self, filter: String) {
+        self.filter = filter;
+        self.refresh_list();
+        self.preview_dirty = true;
+    }
+
     fn kill(&mut self, sess: &Session) {
         match screen_x(&sess.id, &["quit"]) {
             Ok(()) => self.info(format!("Killed {}", sess.id)),
@@ -708,6 +842,34 @@ impl App {
     fn on_key(&mut self, key: KeyEvent, term: &mut Term) -> io::Result<bool> {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => self.on_key_normal(key, term),
+            // Any key closes the help window.
+            Mode::Help => Ok(false),
+            Mode::Filter => {
+                let mut filter = self.filter.clone();
+                match key.code {
+                    KeyCode::Esc => filter.clear(),
+                    KeyCode::Enter => {}
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        self.mode = Mode::Filter;
+                    }
+                    KeyCode::Char(c)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        if !c.is_whitespace() && filter.chars().count() < MAX_NAME_LEN {
+                            filter.push(c);
+                        }
+                        self.mode = Mode::Filter;
+                    }
+                    _ => self.mode = Mode::Filter,
+                }
+                if filter != self.filter {
+                    self.set_filter(filter);
+                }
+                Ok(false)
+            }
             Mode::Input { kind, mut buf } => {
                 match key.code {
                     KeyCode::Esc => {}
@@ -784,6 +946,7 @@ impl App {
                 }
                 _ => {}
             },
+            Mode::Help if click => self.mode = Mode::Normal,
             // Dialogs: the bottom line holds two buttons (left = confirm,
             // right = cancel); a tap outside the dialog cancels.
             Mode::Input { .. } | Mode::ConfirmKill(_) if click => {
@@ -847,6 +1010,11 @@ impl App {
                 Some(sess) => self.mode = Mode::ConfirmKill(sess),
                 None => self.error("No session selected"),
             },
+            KeyCode::F(1) | KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('/') => self.mode = Mode::Filter,
+            KeyCode::Esc if !self.filter.is_empty() => self.set_filter(String::new()),
+            KeyCode::Char('w') => self.wipe_dead(),
+            KeyCode::Char('u') => self.update(term)?,
             _ => {}
         }
         Ok(false)
@@ -876,13 +1044,19 @@ impl App {
         draw_fkeys(f, fkeys);
 
         match &self.mode {
-            Mode::Normal => {}
+            Mode::Normal | Mode::Filter => {}
+            Mode::Help => draw_help(f, area),
             Mode::Input { kind, buf } => draw_input(f, area, kind, buf),
             Mode::ConfirmKill(sess) => draw_confirm(f, area, sess),
         }
     }
 
     fn draw_sessions(&mut self, f: &mut Frame, area: Rect) {
+        let title = if self.filter.is_empty() && !matches!(self.mode, Mode::Filter) {
+            " Sessions ".to_string()
+        } else {
+            format!(" Sessions matching \"{}\" ", self.filter)
+        };
         let rows: Vec<Row> = self
             .sessions
             .iter()
@@ -906,13 +1080,13 @@ impl App {
             Row::new(vec!["ID/PID", "Name", "Status"]).style(
                 Style::new()
                     .fg(Color::Yellow)
-                    .bg(BG)
+                    .bg(bg())
                     .add_modifier(Modifier::BOLD),
             ),
         )
-        .block(panel_block(" Sessions "))
+        .block(panel_block(&title))
         .style(panel_style())
-        .row_highlight_style(Style::new().fg(Color::Black).bg(Color::Cyan));
+        .row_highlight_style(Style::new().fg(Color::Black).bg(accent()));
         f.render_stateful_widget(table, area, &mut self.table);
         // Rows start below the top border and the header line.
         self.rows_area = Rect::new(
@@ -925,7 +1099,11 @@ impl App {
         if self.sessions.is_empty() {
             let inner = area.inner(ratatui::layout::Margin::new(2, 2));
             f.render_widget(
-                Paragraph::new("No screen sessions. Press F7 to create one.")
+                Paragraph::new(if self.all.is_empty() {
+                    "No screen sessions. Press F7 to create one."
+                } else {
+                    "No session matches. Esc shows all."
+                })
                     .style(panel_style()),
                 inner,
             );
@@ -944,7 +1122,7 @@ impl App {
         ])
         .areas(inner);
 
-        let label = Style::new().fg(Color::Yellow).bg(BG);
+        let label = Style::new().fg(Color::Yellow).bg(bg());
         let field = |name: &'static str, value: String| {
             Line::from(vec![
                 Span::styled(format!(" {name:<9}"), label),
@@ -979,7 +1157,7 @@ impl App {
         let lines: Vec<Line> = if let Some(note) = &self.preview_note {
             vec![Line::styled(
                 format!(" {note}"),
-                Style::new().fg(Color::Gray).bg(BG),
+                Style::new().fg(Color::Gray).bg(bg()),
             )]
         } else {
             let skip = self.preview.len().saturating_sub(parea.height as usize);
@@ -989,16 +1167,23 @@ impl App {
                 .collect()
         };
         f.render_widget(
-            Paragraph::new(lines).style(Style::new().fg(Color::White).bg(BG)),
+            Paragraph::new(lines).style(Style::new().fg(Color::White).bg(bg())),
             parea,
         );
 
-        let hint = Style::new().fg(Color::Cyan).bg(BG);
+        let hint = Style::new().fg(accent()).bg(bg());
         f.render_widget(
             Paragraph::new(vec![
                 Line::styled(" Enter/F3 open  F7 new  F4 rename  F8 kill  r refresh", hint),
-                Line::styled(" In session: F3/F4 session  F12 this menu", hint),
-                Line::styled(" Tab: extra terminal in a session (F2 adds)", hint),
+                Line::styled(
+                    if config().fkeys {
+                        " In session: F3/F4 session  F12 this menu"
+                    } else {
+                        " In session: C-a , . session  C-a m menu"
+                    },
+                    hint,
+                ),
+                Line::styled(" F1 help   / filter   Tab = extra terminal", hint),
             ])
             .style(panel_style()),
             hints,
@@ -1006,6 +1191,15 @@ impl App {
     }
 
     fn draw_status(&self, f: &mut Frame, area: Rect) {
+        if matches!(self.mode, Mode::Filter) {
+            let text = format!(
+                " Filter: {}_    type a name   Enter = keep   Esc = show all",
+                self.filter
+            );
+            let style = Style::new().fg(Color::Black).bg(accent());
+            f.render_widget(Paragraph::new(text).style(style), area);
+            return;
+        }
         let (text, style) = match &self.message {
             Some((msg, true)) => (
                 format!(" {msg}"),
@@ -1029,14 +1223,26 @@ impl App {
                     .selected()
                     .map(|s| format!("{} ({})", s.id, s.status))
                     .unwrap_or_else(|| "none".into());
-                (
-                    format!(
-                        " {n} session{} ({attached} attached) | Selected: {sel} | \
-                         Enter open  In session: F3/F4 prev/next session, F12 back here",
-                        if n == 1 { "" } else { "s" }
-                    ),
-                    Style::new().fg(Color::Black).bg(Color::Gray),
-                )
+                if let Some(v) = update_available() {
+                    (
+                        format!(
+                            " New version {v} available (you have {}) - press u to update | \
+                             {n} session{}",
+                            env!("CARGO_PKG_VERSION"),
+                            if n == 1 { "" } else { "s" }
+                        ),
+                        Style::new().fg(Color::Black).bg(Color::Yellow),
+                    )
+                } else {
+                    (
+                        format!(
+                            " {n} session{} ({attached} attached) | Selected: {sel} | \
+                             Enter open  F1 help",
+                            if n == 1 { "" } else { "s" }
+                        ),
+                        Style::new().fg(Color::Black).bg(Color::Gray),
+                    )
+                }
             }
         };
         f.render_widget(Paragraph::new(text).style(style), area);
@@ -1046,11 +1252,11 @@ impl App {
 // ───────────────────────────── drawing helpers ─────────────────────────────
 
 fn panel_style() -> Style {
-    Style::new().fg(Color::Gray).bg(BG)
+    Style::new().fg(Color::Gray).bg(bg())
 }
 
 fn border_style() -> Style {
-    Style::new().fg(Color::Cyan).bg(BG)
+    Style::new().fg(accent()).bg(bg())
 }
 
 fn panel_block(title: &str) -> Block<'_> {
@@ -1061,7 +1267,7 @@ fn panel_block(title: &str) -> Block<'_> {
             title,
             Style::new()
                 .fg(Color::White)
-                .bg(BG)
+                .bg(bg())
                 .add_modifier(Modifier::BOLD),
         ))
         .style(panel_style())
@@ -1078,7 +1284,8 @@ fn status_style(status: &str) -> Style {
     Style::new().fg(fg)
 }
 
-const KEYS: [(&str, &str); 6] = [
+const KEYS: [(&str, &str); 7] = [
+    ("1", "Help"),
     ("2", "Refresh"),
     ("3", "Open"),
     ("4", "Rename"),
@@ -1098,7 +1305,7 @@ fn hit(r: Rect, col: u16, row: u16) -> bool {
 fn draw_fkeys(f: &mut Frame, area: Rect) {
     let cell = fkey_cell_width(area);
     let num = Style::new().fg(Color::White).bg(Color::Black);
-    let lab = Style::new().fg(Color::Black).bg(Color::Cyan);
+    let lab = Style::new().fg(Color::Black).bg(accent());
     let mut spans = Vec::new();
     for (n, l) in KEYS {
         let n = format!("{n:>2}");
@@ -1153,7 +1360,7 @@ fn draw_input(f: &mut Frame, area: Rect, kind: &InputKind, buf: &str) {
             Span::raw(" "),
             Span::styled(
                 format!("{visible:<field_w$}"),
-                Style::new().fg(Color::Black).bg(Color::Cyan),
+                Style::new().fg(Color::Black).bg(accent()),
             ),
         ]),
         Line::from(""),
@@ -1161,6 +1368,23 @@ fn draw_input(f: &mut Frame, area: Rect, kind: &InputKind, buf: &str) {
     ];
     f.render_widget(Paragraph::new(lines).style(dialog), inner);
     f.set_cursor_position((inner.x + 1 + shown as u16, inner.y + 2));
+}
+
+fn draw_help(f: &mut Frame, area: Rect) {
+    let dialog = Style::new().fg(Color::Black).bg(Color::Gray);
+    let rect = centered(area, 68, MENU_HELP.len() as u16 + 4);
+    f.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_type(BorderType::Double)
+        .title(" Help ")
+        .title_alignment(Alignment::Center)
+        .title_bottom(" press any key to close ")
+        .style(dialog);
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let mut lines = vec![Line::from("")];
+    lines.extend(MENU_HELP.iter().map(|l| Line::from(format!(" {l}"))));
+    f.render_widget(Paragraph::new(lines).style(dialog), inner);
 }
 
 fn draw_confirm(f: &mut Frame, area: Rect, sess: &Session) {
@@ -1290,6 +1514,11 @@ fn main() {
             return;
         }
         Some("--update") | Some("update") => std::process::exit(self_update()),
+        Some("--setup") => std::process::exit(setup::setup()),
+        Some("--autostart") => {
+            std::process::exit(setup::autostart(args.get(1).map(String::as_str)))
+        }
+        Some("--uninstall") => std::process::exit(setup::uninstall()),
         Some(other) => {
             eprintln!("mcscreen: unknown argument '{other}'\n\n{HELP}");
             std::process::exit(2);
@@ -1305,6 +1534,7 @@ fn main() {
     let result = (|| -> io::Result<()> {
         let mut term = init_terminal()?;
         let mut app = App::new();
+        spawn_update_check();
         run(&mut term, &mut app)
     })();
     restore_terminal();
@@ -1340,6 +1570,15 @@ mod tests {
     #[test]
     fn parses_empty() {
         assert!(parse_sessions("No Sockets found in /run/screen/S-x.\n").is_empty());
+    }
+
+    #[test]
+    fn compares_versions() {
+        assert!(is_newer("0.10.0", "0.9.9"));
+        assert!(is_newer("v1.0.0", "0.9.9"));
+        assert!(!is_newer("0.5.0", "0.5.0"));
+        assert!(!is_newer("0.4.9", "0.5.0"));
+        assert!(!is_newer("garbage", "0.5.0"));
     }
 
     #[test]

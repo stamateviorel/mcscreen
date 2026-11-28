@@ -1,35 +1,19 @@
 # mcscreen
 
-A Midnight Commander-style terminal UI for managing GNU `screen` sessions,
-written in Rust with `ratatui` and `crossterm`.
+A Midnight Commander-style menu for GNU `screen` sessions, written in Rust
+with `ratatui` and `crossterm`.
 
-- Left panel: all sessions from `screen -ls` (PID, name, status).
-- Right panel: details of the selected session and a live preview of its
-  current window (taken with `screen -X hardcopy`, nothing is typed into the
-  session).
-- Opening a session gives it two bars. The **top bar** lists all sessions,
-  the current one highlighted, with the tabs of a session in parentheses; it
-  refreshes every few seconds and scrolls (cut with `...`) when the list is
-  longer than the terminal. The **bottom bar** shows the menu keys.
-- F3/F4 inside a session jump straight to the previous/next session; F12
-  goes back to the mcscreen menu.
-
-## Keys
-
-| Where | Key | Action |
-|---|---|---|
-| mcscreen | Up/Down, `j`/`k` | select a session |
-| mcscreen | Enter, F3 | attach to the selected session |
-| mcscreen | F7 | new session (asks for a name) and attach |
-| mcscreen | F4 | rename the selected session |
-| mcscreen | F8 | kill the selected session (asks `y`/`n`) |
-| mcscreen | F2, `r` | refresh now |
-| mcscreen | F10, `q` | quit (sessions keep running) |
-| mcscreen | mouse / touch | tap a session to select, tap again to open; tap the bottom-bar buttons and dialog buttons; wheel scrolls |
-| inside a session | F3 / F4 | jump straight to the previous / next session |
-| inside a session | F12 | back to the mcscreen menu |
-| inside a session | F2 | new tab in this session |
-| inside a session | F5 / F6 | previous / next tab in this session |
+- A menu with all sessions and a live preview of the selected one (nothing is
+  typed into the session).
+- Open, create, rename and kill sessions with single keys, mouse or touch.
+- Inside a session, **F3/F4** jump straight to the previous/next session and
+  **F12** returns to the menu.
+- Two bars inside every session: the top bar lists all sessions (current one
+  highlighted, tabs in parentheses, scrolling when it gets long); the bottom
+  bar shows the keys.
+- Opening a session takes it over from other terminals, so it always fits the
+  device you are on (phone, laptop, ...).
+- Quitting the menu never stops your sessions.
 
 ## Install
 
@@ -44,54 +28,94 @@ Then type `mcscreen`. That is all.
 What the installer does:
 
 1. Installs GNU `screen` if it is missing (asks for your sudo password).
-2. Puts the `mcscreen` program in `~/.local/bin`. On normal PCs and servers
-   (x86_64) and on Raspberry Pi (64-bit and 32-bit, including Pi Zero) it
-   downloads a ready-made binary, so you do **not** need Rust. On other
-   machines it builds from source (needs Rust and `git`).
-3. Adds the top bar and the F2-F6/F12 keys to `~/.screenrc`. Only a marked
-   block is written; the rest of the file is left alone.
+2. Puts the `mcscreen` program in `~/.local/bin`. On PCs and servers (x86_64)
+   and on Raspberry Pi (64-bit and 32-bit, including Pi Zero) it downloads a
+   ready-made binary and checks its checksum, so you do **not** need Rust.
+   Elsewhere it builds from source (needs Rust and `git`).
+3. Adds a marked block to `~/.screenrc` for the bars and keys; the rest of
+   the file is left alone.
 4. Adds `~/.local/bin` to your `PATH` if needed.
 
-## Update
+## Quick guide
+
+1. Type `mcscreen`. Your sessions are on the left, a preview on the right.
+2. No sessions yet? Press **F7**, type a name, press Enter. You are now inside
+   the new session and can work as in any terminal.
+3. Press **F4** to jump to the next session and **F3** to the previous one.
+   The bar at the top shows all sessions; the one you are in is highlighted.
+4. Press **F12** to go back to the menu. The session keeps running.
+5. A *tab* is an extra terminal inside the same session (for example one for
+   logs, one for a shell). **F2** opens a tab, **F5**/**F6** switch tabs.
+6. **F10** or `q` leaves the menu. Your sessions keep running in the
+   background, even if you log out.
+7. To really end a session: select it in the menu, press **F8**, then `y`.
+8. **F1** in the menu shows all of this.
+
+## Keys
+
+| Where | Key | Action |
+|---|---|---|
+| menu | Up/Down, `j`/`k` | select a session |
+| menu | Enter, F3 | open the selected session |
+| menu | F7 / F4 / F8 | new / rename / kill |
+| menu | F2, `r` | refresh |
+| menu | `/` | filter the list by name (Esc shows all again) |
+| menu | `w` | remove dead sessions |
+| menu | `u` | install an update when one is offered |
+| menu | F1, `?` | help |
+| menu | F10, `q` | quit (sessions keep running) |
+| menu | mouse / touch | tap a session to select, tap again to open; tap the buttons |
+| in a session | F3 / F4 or `Ctrl-a ,` / `Ctrl-a .` | previous / next session |
+| in a session | F12 or `Ctrl-a m` | back to the menu |
+| in a session | F2 or `Ctrl-a c` | new tab |
+| in a session | F5 / F6 or `Ctrl-a p` / `Ctrl-a n` | previous / next tab |
+
+`Ctrl-a m` means: press Ctrl+A, let go, then press `m`.
+
+## Open the menu automatically on SSH login
+
+```sh
+mcscreen --autostart on      # and: mcscreen --autostart off
+```
+
+When you connect over SSH the menu opens straight away; F10 gives you the
+normal shell. It adds a marked block to `~/.bashrc`.
+
+## Updates
+
+When the menu starts it checks GitHub for a newer version and, if there is
+one, shows a line at the bottom: press `u` to install it. Or from the shell:
 
 ```sh
 mcscreen --update
 ```
 
-This downloads and installs the newest version; if you already have it,
-nothing is downloaded. (On versions before 0.2.1,
-run the install command above again instead - it does the same.) Running
-sessions are not affected.
+If you already have the newest version nothing is downloaded. A menu that is
+open on another device restarts itself into the new version.
 
-## Quick guide
+## Settings
 
-1. Type `mcscreen`. You see your sessions on the left, a preview on the right.
-2. No sessions yet? Press **F7**, type a name, press Enter. You are now inside
-   the new session and can work as in any terminal.
-3. Press **F4** to jump to the next session and **F3** to the previous one.
-   The bar at the top shows all sessions; the one you are in is highlighted.
-   The bar at the bottom reminds you of the keys.
-4. Press **F12** to go back to the mcscreen menu. The session keeps running.
-   There, pick a session with the arrow keys and press **Enter** to open it.
-5. A *tab* is an extra terminal inside the same session (for example one
-   for logs, one for a shell). Want several terminals inside one session? **F2** opens another tab,
-   **F5**/**F6** switch tabs.
-6. **F10** or `q` leaves mcscreen. Your sessions keep running in the
-   background, even if you log out; start `mcscreen` again to return to them.
-7. Everything in mcscreen also works with the mouse or a touch screen: tap a
-   session to select it, tap it again to open it, tap the buttons in the
-   bottom bar. (To select text with the mouse, hold Shift while dragging.)
-8. To really end a session: select it and press **F8**, then `y`.
+`~/.config/mcscreen/config` (created on install, everything commented out):
+
+```
+fkeys = off          # do not take F2-F6/F12 inside sessions (for htop, mc, ...)
+update_check = off   # never contact GitHub on its own
+background = black   # black, blue or default
+accent = cyan        # cyan, green, yellow, magenta, red, blue or white
+```
+
+After changing it run `mcscreen --setup` and reopen your sessions from the
+menu. With `fkeys = off` the `Ctrl-a` shortcuts above keep working.
 
 ## Troubleshooting
 
 - **`mcscreen: command not found`** - open a new terminal, or run
   `source ~/.bashrc`, or start it as `~/.local/bin/mcscreen`.
-- **F3/F4 only work when the session was opened from mcscreen** - they hand
-  over to mcscreen, which opens the neighbouring session. If you attached
-  with plain `screen -r`, they just detach.
-- **The F-keys do nothing inside an old session** - open it once from mcscreen
-  with Enter; that adds the bar and keys to it.
+- **htop / mc inside a session do not get their F-keys** - set `fkeys = off`
+  (see Settings).
+- **F3/F4 just detach** - the jump needs the session to be opened from the
+  mcscreen menu; with plain `screen -r` there is nobody to open the next one.
+- **No bars or keys in an old session** - open it once from the menu.
 - **Building from source instead** - clone the repository and run
   `MCSCREEN_FROM_SOURCE=1 ./install.sh` (needs Rust from https://rustup.rs and
   a C compiler).
@@ -99,26 +123,23 @@ sessions are not affected.
 ## Uninstall
 
 ```sh
-rm ~/.local/bin/mcscreen
+mcscreen --uninstall
 ```
 
-and delete the lines between `# >>> mcscreen >>>` and `# <<< mcscreen <<<` in
-`~/.screenrc`.
+Removes the program, its blocks in `~/.screenrc` and `~/.bashrc`, and the
+settings. Your screen sessions keep running.
 
 ## Notes
 
-- Sessions that are attached elsewhere are previewed only on selection or
-  manual refresh, because each hardcopy shows a notice on attached displays.
-- F2-F6 and F12 are taken by screen inside sessions, so programs running there
-  no longer receive those keys.
-- When mcscreen first adds the bars to an already running session, the
-  window loses two rows and its top lines move into scrollback.
-- Opening a session from mcscreen detaches it from any other terminal first
-  (for example a phone you left connected), so its windows always take the
-  size of the terminal you are using now. The other terminal drops back to
-  its mcscreen menu.
-- The key bar is at the bottom because GNU screen 4.x can only draw one bar
-  at the top of the terminal.
-- For the session you are in, the tabs are shown with their number and title
-  (active one in brackets). For other sessions the bar shows the programs
-  started in their tabs.
+- Sessions attached on another terminal are previewed only when selected or
+  refreshed by hand, because each preview shows a notice on that terminal.
+- The bars take two rows. The key bar is at the bottom because GNU screen 4.x
+  can only draw one bar at the top.
+- For the session you are in, the top bar shows tabs with number and title;
+  for other sessions it shows the programs started in their tabs.
+- A session opened from the menu is shown on one device at a time; the device
+  that opens it last gets it.
+
+## Licence
+
+MIT - see [LICENSE](LICENSE).

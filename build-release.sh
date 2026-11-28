@@ -13,4 +13,5 @@ build x86_64-unknown-linux-musl      mcscreen-x86_64-linux
 build aarch64-unknown-linux-musl     mcscreen-aarch64-linux "-C linker=rust-lld"
 build armv7-unknown-linux-musleabihf mcscreen-armv7-linux   "-C linker=rust-lld"
 build arm-unknown-linux-musleabihf   mcscreen-armv6-linux   "-C linker=rust-lld"
+(cd dist && sha256sum mcscreen-*-linux > SHA256SUMS)
 ls -l dist

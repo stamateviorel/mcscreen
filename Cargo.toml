@@ -1,8 +1,10 @@
 [package]
 name = "mcscreen"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2021"
 description = "Midnight Commander-style TUI for managing GNU screen sessions"
+license = "MIT"
+repository = "https://github.com/stamateviorel/mcscreen"
 
 [dependencies]
 ratatui = "0.29"
