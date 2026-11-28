@@ -79,8 +79,22 @@ case "$(uname -m)" in
     *)              ASSET="" ;;
 esac
 
+# Skip the download when the newest release is already installed.
+latest=""
+if command -v curl >/dev/null 2>&1; then
+    latest="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null \
+        | sed -n 's|.*/tag/v||p')" || latest=""
+fi
+up_to_date=0
+if [ "${MCSCREEN_FORCE:-0}" != "1" ] && [ -n "$latest" ] && [ -x "$BIN" ] \
+    && [ "$("$BIN" --version 2>/dev/null)" = "mcscreen $latest" ]; then
+    up_to_date=1
+fi
+
 got_binary=0
-if [ "${MCSCREEN_FROM_SOURCE:-0}" != "1" ] && [ -n "$ASSET" ]; then
+if [ "$up_to_date" = 1 ]; then
+    :
+elif [ "${MCSCREEN_FROM_SOURCE:-0}" != "1" ] && [ -n "$ASSET" ]; then
     say "Downloading the ready-made mcscreen binary ($ASSET)"
     if fetch "https://github.com/$REPO/releases/latest/download/$ASSET" "$WORK/mcscreen" \
         && chmod +x "$WORK/mcscreen" && "$WORK/mcscreen" --version >/dev/null 2>&1; then
@@ -89,11 +103,14 @@ if [ "${MCSCREEN_FROM_SOURCE:-0}" != "1" ] && [ -n "$ASSET" ]; then
         warn "download failed - falling back to building from source"
     fi
 fi
-[ "$got_binary" = 1 ] || build_from_source
-
-mkdir -p "$BIN_DIR"
-install -m 755 "$WORK/mcscreen" "$BIN"
-say "Installed $("$BIN" --version) to $BIN"
+if [ "$up_to_date" = 1 ]; then
+    say "mcscreen $latest is already the latest version - nothing to download"
+else
+    [ "$got_binary" = 1 ] || build_from_source
+    mkdir -p "$BIN_DIR"
+    install -m 755 "$WORK/mcscreen" "$BIN"
+    say "Installed $("$BIN" --version) to $BIN"
+fi
 
 # ── 3. ~/.screenrc (top bar + F-keys) ───────────────────────────────────────
 if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/install-screenrc.sh" ]; then

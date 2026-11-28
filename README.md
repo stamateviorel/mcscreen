@@ -58,7 +58,8 @@ What the installer does:
 mcscreen --update
 ```
 
-This downloads and installs the newest version. (On versions before 0.2.1,
+This downloads and installs the newest version; if you already have it,
+nothing is downloaded. (On versions before 0.2.1,
 run the install command above again instead - it does the same.) Running
 sessions are not affected.
 
