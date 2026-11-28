@@ -37,6 +37,11 @@ jobs:
           qemu-arm -cpu arm1176 dist/mcscreen-armv6-linux --version
           qemu-aarch64 dist/mcscreen-aarch64-linux --help > /dev/null
 
+      - name: Web interface test (server, API, terminal over HTTPS)
+        run: |
+          sudo apt-get install -y -qq screen openssl
+          BIN="$PWD/dist/mcscreen-x86_64-linux" tests/web.sh
+
       - name: Installer syntax
         run: bash -n install.sh
 

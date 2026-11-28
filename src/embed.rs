@@ -48,7 +48,7 @@ pub enum Hop {
 
 // ───────────────────────────── hidden terminal ─────────────────────────────
 
-fn winsize(rows: u16, cols: u16) -> libc::winsize {
+pub(crate) fn winsize(rows: u16, cols: u16) -> libc::winsize {
     libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 }
 }
 
@@ -69,7 +69,7 @@ fn open_pty(rows: u16, cols: u16) -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((master, slave))
 }
 
-fn spawn_in_pty(cmd: &mut Command, rows: u16, cols: u16) -> io::Result<(Child, OwnedFd)> {
+pub(crate) fn spawn_in_pty(cmd: &mut Command, rows: u16, cols: u16) -> io::Result<(Child, OwnedFd)> {
     let (master, slave) = open_pty(rows, cols)?;
     cmd.stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
@@ -85,15 +85,19 @@ fn spawn_in_pty(cmd: &mut Command, rows: u16, cols: u16) -> io::Result<(Child, O
             Ok(())
         });
     }
-    Ok((cmd.spawn()?, master))
+    let child = cmd.spawn();
+    // The command object would keep the hidden terminal's far side open, and
+    // its end would then go unnoticed here.
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    Ok((child?, master))
 }
 
-fn read_fd(fd: RawFd, buf: &mut [u8]) -> isize {
+pub(crate) fn read_fd(fd: RawFd, buf: &mut [u8]) -> isize {
     // SAFETY: buf is valid for buf.len() bytes.
     unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }
 }
 
-fn write_all_fd(fd: RawFd, mut data: &[u8]) {
+pub(crate) fn write_all_fd(fd: RawFd, mut data: &[u8]) {
     while !data.is_empty() {
         // SAFETY: data is valid for data.len() bytes.
         let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };

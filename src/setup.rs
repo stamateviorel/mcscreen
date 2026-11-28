@@ -362,6 +362,8 @@ pub fn setup() -> i32 {
             return 1;
         }
     }
+    // After an update the web interface should run the new version too.
+    crate::web::restart_if_running();
     0
 }
 
@@ -421,6 +423,7 @@ pub fn uninstall() -> i32 {
         "the mcscreen block from ~/.screenrc",
         replace_block(&screenrc_path(), SCREENRC_BEGIN, SCREENRC_END, None),
     );
+    step("the web interface service", crate::web::remove_service());
     let bashrc = home().join(".bashrc");
     step(
         "the autostart block from ~/.bashrc",

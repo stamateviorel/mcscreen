@@ -2,6 +2,7 @@
 
 mod embed;
 mod setup;
+mod web;
 
 use std::{
     env, fs,
@@ -244,6 +245,7 @@ USAGE:
     mcscreen                     open the menu
     mcscreen --update            install the newest version (if there is one)
     mcscreen --autostart on|off  open the menu automatically on SSH login
+    mcscreen --web on|off|status web interface for browsers and phones (off by default)
     mcscreen --setup             (re)write the ~/.screenrc block and settings
     mcscreen --uninstall         remove mcscreen and everything it added
     mcscreen --help | --version
@@ -1620,6 +1622,7 @@ fn main() {
             std::process::exit(setup::autostart(args.get(1).map(String::as_str)))
         }
         Some("--uninstall") => std::process::exit(setup::uninstall()),
+        Some("--web") => std::process::exit(web::main(&args[1..])),
         Some(other) => {
             eprintln!("mcscreen: unknown argument '{other}'\n\n{HELP}");
             std::process::exit(2);

@@ -1,6 +1,6 @@
 [package]
 name = "mcscreen"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2021"
 description = "Midnight Commander-style TUI for managing GNU screen sessions"
 license = "MIT"
@@ -11,6 +11,15 @@ ratatui = "0.29"
 crossterm = "0.28"
 vt100 = "0.15"
 libc = "0.2.191"
+# Web interface (mcscreen --web): TLS in pure Rust, so every target builds
+# without a C toolchain.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.0.2-alpha"
+rustls-pemfile = "2"
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+pbkdf2 = "0.12"
 
 [profile.release]
 opt-level = 3

@@ -6,6 +6,7 @@ with `ratatui` and `crossterm`.
 - A menu with all sessions and a live preview of the selected one (nothing is
   typed into the session).
 - Open, create, rename and kill sessions with single keys, mouse or touch.
+- Optional web interface for phones and browsers, installable as an app.
 - Inside a session, **F3/F4** jump straight to the previous/next session and
   **F12** returns to the menu.
 - Two bars inside every session: the top bar lists all sessions (current one
@@ -127,6 +128,64 @@ All keys keep working as before. What to know before turning it on:
   on to programs that ask for the mouse.
 - The setting is per device: one device can use it while another does not.
 
+## Web interface (optional)
+
+mcscreen can also serve your sessions to a browser: a terminal per session,
+session tabs on top, and a row of touch keys (Esc, Tab, Ctrl, Alt, arrows,
+PgUp/PgDn, tab switching) made for phones. It is off until you enable it.
+
+```bash
+mcscreen --web on          # asks for a password, then starts the service
+```
+
+It prints the addresses to open, e.g. `https://192.168.1.10:8022`. The
+service starts again after a reboot. Other commands:
+
+```bash
+mcscreen --web status      # running? at which addresses?
+mcscreen --web off         # stop and disable (sessions keep running)
+mcscreen --web password    # change the password (signs everyone out)
+mcscreen --web cert NAME   # new certificate, with an extra host name/address
+mcscreen --web on --port 9000 --bind 10.0.0.2   # another port / one address only
+```
+
+In the page:
+
+- Tap a session to open it; `+` creates one; `⋮` has rename, kill, new tab,
+  copy screen text, paste, text size and sign out.
+- Several sessions can stay open at once and switching is instant, or switch
+  "Keep several sessions open" off to hold only one.
+- A session shown here is detached from wherever else it was open (same as in
+  the menu), and the other place says so and offers "Take it back".
+- It reconnects by itself after the phone slept or the network changed.
+
+**Install as an app (PWA).** The certificate is self-signed, so the browser
+warns once; accept it and the page works. To *install* it ("Add to home
+screen", full screen, own icon) the phone has to trust the certificate:
+open `https://<address>:8022/cert` (also in the `⋮` menu), then on Android
+*Settings > Security > Encryption & credentials > Install a certificate > CA
+certificate*; on iPhone install the downloaded profile and switch it on under
+*Settings > General > About > Certificate Trust Settings*. The certificate
+lists the server's host name and addresses at the time it was made - if you
+reach the server under another name (for example a VPN address added later),
+run `mcscreen --web cert <that name or address>` and install the new one.
+
+**Security.** A web terminal is a login to your server, so:
+
+- Use it on your home network or through a VPN (WireGuard, Tailscale). Do not
+  forward the port to the internet.
+- The password is stored hashed, logins last 30 days, and five wrong
+  passwords block that address for five minutes.
+- The encryption (HTTPS) uses a pure-Rust library that has not had a
+  professional security audit. It keeps the binary free of system
+  dependencies and is fine behind a VPN, which is the real protection.
+  With your own reverse proxy use `mcscreen --web on --no-tls --bind 127.0.0.1`.
+- Needs `openssl` (to create the certificate) and systemd (for the service;
+  without it: `mcscreen --web on --no-service`, then `mcscreen --web run`).
+
+Not supported in the page: scrolling back with a finger (use screen's copy
+mode, `Ctrl-a Esc`) and selecting text by touch (use "Copy screen text").
+
 ## Troubleshooting
 
 - **`mcscreen: command not found`** - open a new terminal, or run
@@ -145,7 +204,9 @@ All keys keep working as before. What to know before turning it on:
 `cargo test` runs the unit tests. `tests/functional.sh` (needs `tmux`) drives
 the real program with simulated keys and mouse clicks in a private scratch
 setup - both bar modes, switching sessions, full-screen programs, resizing,
-and several menus working at the same time.
+and several menus working at the same time. `tests/web.sh` tests the web
+interface the same way: the server with `python3`, and the page itself in a
+headless phone-sized browser when Playwright is installed.
 
 ## Uninstall
 

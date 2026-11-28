@@ -1,0 +1,1384 @@
+//! Optional web interface (`mcscreen --web on`).
+//!
+//! A small HTTPS server that shows the screen sessions in a browser: a
+//! terminal (xterm.js) per session, session tabs and touch keys. It is off
+//! until enabled, asks for a password, and runs as a systemd user service.
+//!
+//! Each terminal in the browser is a WebSocket; behind it `screen -d -r`
+//! runs in a hidden terminal, exactly as when the menu opens a session.
+
+use std::{
+    collections::HashMap,
+    env, fs,
+    io::{self, BufRead, Read, Write},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{OpenOptionsExt, PermissionsExt},
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use hmac::{Hmac, Mac};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use sha1::{Digest, Sha1};
+use sha2::Sha256;
+
+use crate::{
+    embed, list_sessions, output_within, screen_query, screen_x, session_tabs, setup, valid_name,
+    COMMAND_LIMIT, MAX_NAME_LEN,
+};
+
+const DEFAULT_PORT: u16 = 8022;
+const UNIT: &str = "mcscreen-web.service";
+const PBKDF2_ROUNDS: u32 = 120_000;
+/// How long a login lasts.
+const LOGIN_SECONDS: u64 = 30 * 24 * 3600;
+const MAX_CONNECTIONS: usize = 64;
+
+// ───────────────────────────── bundled web app ─────────────────────────────
+
+const ASSETS: [(&str, &str, &[u8]); 10] = [
+    ("/", "text/html; charset=utf-8", include_bytes!("../web/index.html")),
+    ("/app.js", "text/javascript; charset=utf-8", include_bytes!("../web/app.js")),
+    ("/app.css", "text/css; charset=utf-8", include_bytes!("../web/app.css")),
+    ("/sw.js", "text/javascript; charset=utf-8", include_bytes!("../web/sw.js")),
+    (
+        "/manifest.webmanifest",
+        "application/manifest+json",
+        include_bytes!("../web/manifest.webmanifest"),
+    ),
+    ("/icon-192.png", "image/png", include_bytes!("../web/icon-192.png")),
+    ("/icon-512.png", "image/png", include_bytes!("../web/icon-512.png")),
+    ("/vendor/xterm.js", "text/javascript; charset=utf-8", include_bytes!("../web/vendor/xterm.js")),
+    ("/vendor/xterm.css", "text/css; charset=utf-8", include_bytes!("../web/vendor/xterm.css")),
+    (
+        "/vendor/addon-fit.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/vendor/addon-fit.js"),
+    ),
+];
+
+// ───────────────────────────── settings ─────────────────────────────
+
+/// `~/.config/mcscreen/web`: written by `mcscreen --web on`.
+#[derive(Clone, Default)]
+struct WebConfig {
+    port: u16,
+    bind: String,
+    tls: bool,
+    /// "pbkdf2-sha256$rounds$salt$hash" (hex).
+    password: String,
+    /// Key that signs login cookies (hex).
+    secret: String,
+}
+
+fn dir() -> PathBuf {
+    setup::config_path().parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn web_path() -> PathBuf {
+    dir().join("web")
+}
+
+fn cert_path() -> PathBuf {
+    dir().join("web-cert.pem")
+}
+
+fn key_path() -> PathBuf {
+    dir().join("web-key.pem")
+}
+
+fn load_config() -> WebConfig {
+    let mut c = WebConfig { port: DEFAULT_PORT, bind: "0.0.0.0".into(), tls: true, ..Default::default() };
+    for line in fs::read_to_string(web_path()).unwrap_or_default().lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let v = v.trim();
+        match k.trim() {
+            "port" => c.port = v.parse().unwrap_or(DEFAULT_PORT),
+            "bind" => c.bind = v.to_string(),
+            "tls" => c.tls = v != "off",
+            "password" => c.password = v.to_string(),
+            "secret" => c.secret = v.to_string(),
+            _ => {}
+        }
+    }
+    c
+}
+
+fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    f.write_all(data)
+}
+
+fn save_config(c: &WebConfig) -> io::Result<()> {
+    let text = format!(
+        "# mcscreen web interface. Managed by `mcscreen --web ...`.\n\
+         port = {}\nbind = {}\ntls = {}\npassword = {}\nsecret = {}\n",
+        c.port,
+        c.bind,
+        if c.tls { "on" } else { "off" },
+        c.password,
+        c.secret
+    );
+    write_private(&web_path(), text.as_bytes())
+}
+
+// ───────────────────────────── small helpers ─────────────────────────────
+
+fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; n];
+    fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// Compare without stopping at the first difference.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn hash_password(password: &str) -> io::Result<String> {
+    let salt = random_bytes(16)?;
+    let mut out = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, PBKDF2_ROUNDS, &mut out);
+    Ok(format!("pbkdf2-sha256${PBKDF2_ROUNDS}${}${}", hex(&salt), hex(&out)))
+}
+
+fn check_password(stored: &str, password: &str) -> bool {
+    let parts: Vec<&str> = stored.split('$').collect();
+    let [_, rounds, salt, hash] = parts[..] else { return false };
+    let (Ok(rounds), Some(salt), Some(hash)) = (rounds.parse::<u32>(), unhex(salt), unhex(hash))
+    else {
+        return false;
+    };
+    let mut out = vec![0u8; hash.len()];
+    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, rounds, &mut out);
+    same(&out, &hash)
+}
+
+fn sign(secret: &[u8], text: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("any key length works");
+    mac.update(text.as_bytes());
+    hex(&mac.finalize().into_bytes())
+}
+
+/// Login cookie value: "<expiry>.<signature>".
+fn make_token(secret: &[u8]) -> String {
+    let expiry = (now() + LOGIN_SECONDS).to_string();
+    format!("{expiry}.{}", sign(secret, &expiry))
+}
+
+fn token_valid(secret: &[u8], token: &str) -> bool {
+    let Some((expiry, sig)) = token.split_once('.') else { return false };
+    expiry.parse::<u64>().is_ok_and(|e| e > now()) && same(sign(secret, expiry).as_bytes(), sig.as_bytes())
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The string value of `"key": "..."` in a small flat JSON object.
+fn json_str(body: &str, key: &str) -> Option<String> {
+    let start = body.find(&format!("\"{key}\""))? + key.len() + 2;
+    let rest = body[start..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    loop {
+        match chars.next()? {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'u' => {
+                    let code: String = chars.by_ref().take(4).collect();
+                    out.push(char::from_u32(u32::from_str_radix(&code, 16).ok()?)?);
+                }
+                c => out.push(c),
+            },
+            c => out.push(c),
+        }
+    }
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ───────────────────────────── connections ─────────────────────────────
+
+enum Conn {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
+}
+
+impl Conn {
+    fn sock(&self) -> &TcpStream {
+        match self {
+            Conn::Plain(s) => s,
+            Conn::Tls(t) => &t.sock,
+        }
+    }
+
+    /// Decrypted data that is already waiting (nothing is read from the network).
+    fn drain_ready(&mut self, out: &mut Vec<u8>) -> io::Result<bool> {
+        let Conn::Tls(t) = self else { return Ok(false) };
+        let mut tmp = [0u8; 8192];
+        loop {
+            match t.conn.reader().read(&mut tmp) {
+                Ok(0) => return Ok(true),
+                Ok(n) => out.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// The socket is readable: take what is there. Returns true at end of stream.
+    fn pump_in(&mut self, out: &mut Vec<u8>) -> io::Result<bool> {
+        match self {
+            Conn::Plain(s) => {
+                let mut tmp = [0u8; 8192];
+                let n = s.read(&mut tmp)?;
+                out.extend_from_slice(&tmp[..n]);
+                Ok(n == 0)
+            }
+            Conn::Tls(t) => {
+                if t.conn.read_tls(&mut t.sock)? == 0 {
+                    return Ok(true);
+                }
+                t.conn.process_new_packets().map_err(io::Error::other)?;
+                let eof = self.drain_ready(out)?;
+                if let Conn::Tls(t) = self {
+                    while t.conn.wants_write() {
+                        t.conn.write_tls(&mut t.sock)?;
+                    }
+                }
+                Ok(eof)
+            }
+        }
+    }
+}
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.read(buf),
+            Conn::Tls(t) => t.read(buf),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.write(buf),
+            Conn::Tls(t) => t.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Conn::Plain(s) => s.flush(),
+            Conn::Tls(t) => t.flush(),
+        }
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    query: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> &str {
+        self.headers.get(name).map(String::as_str).unwrap_or("")
+    }
+
+    fn cookie(&self, name: &str) -> Option<&str> {
+        self.header("cookie")
+            .split(';')
+            .find_map(|kv| kv.trim().split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| v))
+    }
+
+    /// Browsers say where a request comes from; it must be this very site.
+    /// (Stops other web pages from using the login of someone who is signed in.)
+    fn same_origin(&self, need_origin: bool) -> bool {
+        match self.headers.get("origin") {
+            None => !need_origin,
+            Some(origin) => origin
+                .split_once("://")
+                .is_some_and(|(_, host)| !host.is_empty() && host == self.header("host")),
+        }
+    }
+}
+
+/// Read one HTTP request. `buf` keeps bytes that arrived after it.
+fn read_request(conn: &mut Conn, buf: &mut Vec<u8>) -> io::Result<Option<Request>> {
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 16384 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "request too large"));
+        }
+        let n = conn.read(&mut tmp)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next().unwrap_or("").split(' ');
+    let method = first.next().unwrap_or("").to_string();
+    let target = first.next().unwrap_or("");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let headers: HashMap<String, String> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let length: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if length > 65536 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
+    }
+    let total = head_end + 4 + length;
+    while buf.len() < total {
+        let n = conn.read(&mut tmp)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = buf[head_end + 4..total].to_vec();
+    buf.drain(..total);
+    Ok(Some(Request { method, path: path.to_string(), query: query.to_string(), headers, body }))
+}
+
+const SECURITY_HEADERS: &str = "X-Content-Type-Options: nosniff\r\n\
+    X-Frame-Options: DENY\r\n\
+    Referrer-Policy: no-referrer\r\n\
+    Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; \
+    connect-src 'self' ws: wss:; img-src 'self' data:; frame-ancestors 'none'\r\n";
+
+fn respond(conn: &mut Conn, status: &str, ctype: &str, extra: &str, body: &[u8]) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\
+         Cache-Control: no-cache\r\n{SECURITY_HEADERS}{extra}\r\n",
+        body.len()
+    );
+    conn.write_all(head.as_bytes())?;
+    conn.write_all(body)?;
+    conn.flush()
+}
+
+fn respond_json(conn: &mut Conn, status: &str, body: &str) -> io::Result<()> {
+    respond(conn, status, "application/json", "", body.as_bytes())
+}
+
+// ───────────────────────────── server ─────────────────────────────
+
+struct Server {
+    cfg: WebConfig,
+    secret: Vec<u8>,
+    tls: Option<Arc<ServerConfig>>,
+    /// Wrong passwords per address: (count, time of the first).
+    fails: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    connections: AtomicUsize,
+}
+
+impl Server {
+    fn authed(&self, req: &Request) -> bool {
+        req.cookie("mcs").is_some_and(|t| token_valid(&self.secret, t))
+    }
+
+    fn cookie(&self, value: &str, max_age: u64) -> String {
+        format!(
+            "Set-Cookie: mcs={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{}\r\n",
+            if self.cfg.tls { "; Secure" } else { "" }
+        )
+    }
+
+    /// False when this address has guessed wrong too often lately.
+    fn may_try(&self, ip: IpAddr) -> bool {
+        let mut fails = self.fails.lock().unwrap_or_else(|e| e.into_inner());
+        fails.retain(|_, (_, since)| since.elapsed() < Duration::from_secs(300));
+        fails.get(&ip).is_none_or(|(n, _)| *n < 5)
+    }
+
+    fn failed(&self, ip: IpAddr) {
+        let mut fails = self.fails.lock().unwrap_or_else(|e| e.into_inner());
+        fails.entry(ip).or_insert((0, Instant::now())).0 += 1;
+    }
+}
+
+fn load_tls() -> Result<Arc<ServerConfig>, String> {
+    let read = |p: PathBuf| fs::read(&p).map_err(|e| format!("cannot read {}: {e}", p.display()));
+    let certs: Vec<_> = rustls_pemfile::certs(&mut &read(cert_path())?[..])
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("bad certificate: {e}"))?;
+    let key = rustls_pemfile::private_key(&mut &read(key_path())?[..])
+        .map_err(|e| format!("bad key: {e}"))?
+        .ok_or("no private key in the key file")?;
+    let cfg = ServerConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| e.to_string())?;
+    Ok(Arc::new(cfg))
+}
+
+/// `mcscreen --web run`: serve until killed.
+fn run() -> i32 {
+    let cfg = load_config();
+    if cfg.password.is_empty() {
+        eprintln!("mcscreen: the web interface has no password yet - run:  mcscreen --web on");
+        return 1;
+    }
+    let Some(secret) = unhex(&cfg.secret).filter(|s| s.len() >= 16) else {
+        eprintln!("mcscreen: {} is damaged - run:  mcscreen --web on", web_path().display());
+        return 1;
+    };
+    let tls = if cfg.tls {
+        match load_tls() {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("mcscreen: {e}\nCreate a new certificate with:  mcscreen --web cert");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    // A service has no terminal type of its own; screen wants one.
+    if env::var_os("TERM").is_none_or(|t| t.is_empty() || t == "dumb") {
+        env::set_var("TERM", "xterm-256color");
+    }
+    env::remove_var("STY");
+    let listener = match TcpListener::bind((cfg.bind.as_str(), cfg.port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("mcscreen: cannot listen on {}:{}: {e}", cfg.bind, cfg.port);
+            return 1;
+        }
+    };
+    println!(
+        "mcscreen web interface listening on {}://{}:{}",
+        if cfg.tls { "https" } else { "http" },
+        cfg.bind,
+        cfg.port
+    );
+    let server = Arc::new(Server {
+        cfg,
+        secret,
+        tls,
+        fails: Mutex::new(HashMap::new()),
+        connections: AtomicUsize::new(0),
+    });
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        if server.connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+            continue; // dropped: too many at once
+        }
+        let server = server.clone();
+        server.connections.fetch_add(1, Ordering::Relaxed);
+        thread::spawn(move || {
+            let _ = serve(&server, stream);
+            server.connections.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+    0
+}
+
+fn serve(server: &Server, stream: TcpStream) -> io::Result<()> {
+    let peer = stream.peer_addr()?;
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let _ = stream.set_nodelay(true);
+    let mut conn = match &server.tls {
+        Some(cfg) => {
+            let tls = ServerConnection::new(cfg.clone()).map_err(io::Error::other)?;
+            Conn::Tls(Box::new(StreamOwned::new(tls, stream)))
+        }
+        None => Conn::Plain(stream),
+    };
+    let mut buf = Vec::new();
+    while let Some(req) = read_request(&mut conn, &mut buf)? {
+        if req.path == "/ws" {
+            return websocket(server, conn, req, buf);
+        }
+        route(server, &mut conn, &req, peer)?;
+        if req.header("connection").eq_ignore_ascii_case("close") {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn sessions_json() -> String {
+    let list = list_sessions().unwrap_or_default();
+    let items: Vec<String> = list
+        .iter()
+        .filter(|s| !s.status.contains("Dead"))
+        .map(|s| {
+            let tabs: Vec<String> =
+                session_tabs(&s.pid).iter().map(|t| format!("\"{}\"", json_escape(t))).collect();
+            format!(
+                "{{\"id\":\"{}\",\"name\":\"{}\",\"attached\":{},\"tabs\":[{}]}}",
+                json_escape(&s.id),
+                json_escape(&s.name),
+                s.status.contains("Attached"),
+                tabs.join(",")
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+/// The id of an existing session, or None. Everything that is passed on to
+/// `screen` goes through this, so only real session ids ever reach it.
+fn known_session(id: &str) -> Option<String> {
+    list_sessions().ok()?.into_iter().find(|s| s.id == id && !s.status.contains("Dead")).map(|s| s.id)
+}
+
+fn route(server: &Server, conn: &mut Conn, req: &Request, peer: SocketAddr) -> io::Result<()> {
+    let body = String::from_utf8_lossy(&req.body).into_owned();
+    let ok = |conn: &mut Conn| respond_json(conn, "200 OK", "{\"ok\":true}");
+    let fail = |conn: &mut Conn, msg: &str| {
+        respond_json(conn, "400 Bad Request", &format!("{{\"error\":\"{}\"}}", json_escape(msg)))
+    };
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", path) if !path.starts_with("/api/") && path != "/cert" => {
+            match ASSETS.iter().find(|(p, _, _)| *p == path) {
+                Some((p, ctype, data)) if *p == "/sw.js" => {
+                    // The cache name carries the version, so an update replaces the cache.
+                    let text = String::from_utf8_lossy(data)
+                        .replace("__VERSION__", env!("CARGO_PKG_VERSION"));
+                    respond(conn, "200 OK", ctype, "", text.as_bytes())
+                }
+                Some((_, ctype, data)) => respond(conn, "200 OK", ctype, "", data),
+                None => respond(conn, "404 Not Found", "text/plain", "", b"not found\n"),
+            }
+        }
+        // The certificate is public; phones download it here to trust it.
+        ("GET", "/cert") => match fs::read(cert_path()) {
+            Ok(pem) if server.cfg.tls => respond(
+                conn,
+                "200 OK",
+                "application/x-x509-ca-cert",
+                "Content-Disposition: attachment; filename=\"mcscreen.crt\"\r\n",
+                &pem,
+            ),
+            _ => respond(conn, "404 Not Found", "text/plain", "", b"no certificate\n"),
+        },
+        ("POST", _) if !req.same_origin(false) => {
+            respond_json(conn, "403 Forbidden", "{\"error\":\"wrong origin\"}")
+        }
+        ("POST", "/api/login") => {
+            let ip = peer.ip();
+            if !server.may_try(ip) {
+                return respond_json(
+                    conn,
+                    "429 Too Many Requests",
+                    "{\"error\":\"Too many wrong passwords. Wait five minutes.\"}",
+                );
+            }
+            let password = json_str(&body, "password").unwrap_or_default();
+            if check_password(&server.cfg.password, &password) {
+                let cookie = server.cookie(&make_token(&server.secret), LOGIN_SECONDS);
+                respond(conn, "200 OK", "application/json", &cookie, b"{\"ok\":true}")
+            } else {
+                server.failed(ip);
+                thread::sleep(Duration::from_millis(600));
+                respond_json(conn, "401 Unauthorized", "{\"error\":\"Wrong password\"}")
+            }
+        }
+        ("POST", "/api/logout") => {
+            respond(conn, "200 OK", "application/json", &server.cookie("", 0), b"{\"ok\":true}")
+        }
+        _ if !server.authed(req) => respond_json(conn, "401 Unauthorized", "{\"error\":\"login\"}"),
+        ("GET", "/api/me") => respond_json(
+            conn,
+            "200 OK",
+            &format!("{{\"ok\":true,\"version\":\"{}\"}}", env!("CARGO_PKG_VERSION")),
+        ),
+        ("GET", "/api/sessions") => respond_json(conn, "200 OK", &sessions_json()),
+        ("POST", "/api/new") => {
+            let name = json_str(&body, "name").unwrap_or_default();
+            if let Err(e) = valid_name(&name) {
+                return fail(conn, e);
+            }
+            if name.chars().count() > MAX_NAME_LEN {
+                return fail(conn, "Name is too long");
+            }
+            let made = output_within(
+                Command::new("screen").args(["-dmS", &name]).env_remove("STY"),
+                COMMAND_LIMIT,
+            );
+            match made {
+                Ok(out) if out.status.success() => {
+                    let id = list_sessions()
+                        .unwrap_or_default()
+                        .iter()
+                        .filter(|s| s.name == name)
+                        .max_by_key(|s| s.pid.parse::<u64>().unwrap_or(0))
+                        .map(|s| s.id.clone())
+                        .unwrap_or_default();
+                    respond_json(conn, "200 OK", &format!("{{\"ok\":true,\"id\":\"{}\"}}", json_escape(&id)))
+                }
+                _ => fail(conn, "screen could not create the session"),
+            }
+        }
+        ("POST", "/api/kill" | "/api/rename" | "/api/tab") => {
+            let Some(id) = json_str(&body, "id").and_then(|id| known_session(&id)) else {
+                return fail(conn, "No such session");
+            };
+            let result = match req.path.as_str() {
+                "/api/kill" => screen_x(&id, &["quit"]),
+                "/api/rename" => {
+                    let name = json_str(&body, "name").unwrap_or_default();
+                    if let Err(e) = valid_name(&name) {
+                        return fail(conn, e);
+                    }
+                    if name.chars().count() > MAX_NAME_LEN {
+                        return fail(conn, "Name is too long");
+                    }
+                    screen_x(&id, &["sessionname", &name])
+                }
+                _ => match json_str(&body, "action").as_deref() {
+                    Some("new") => screen_x(&id, &["screen"]),
+                    Some("prev") => screen_x(&id, &["prev"]),
+                    Some("next") => screen_x(&id, &["next"]),
+                    _ => return fail(conn, "Unknown action"),
+                },
+            };
+            match result {
+                Ok(()) => ok(conn),
+                Err(e) => fail(conn, &e),
+            }
+        }
+        _ => respond(conn, "404 Not Found", "text/plain", "", b"not found\n"),
+    }
+}
+
+// ───────────────────────────── terminal over WebSocket ─────────────────────────────
+
+fn ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(payload.len() + 10);
+    f.push(0x80 | opcode);
+    match payload.len() {
+        n if n < 126 => f.push(n as u8),
+        n if n < 65536 => {
+            f.push(126);
+            f.extend_from_slice(&(n as u16).to_be_bytes());
+        }
+        n => {
+            f.push(127);
+            f.extend_from_slice(&(n as u64).to_be_bytes());
+        }
+    }
+    f.extend_from_slice(payload);
+    f
+}
+
+/// Take one complete frame from the front of `buf`: (opcode, final?, payload).
+fn ws_parse(buf: &mut Vec<u8>) -> io::Result<Option<(u8, bool, Vec<u8>)>> {
+    if buf.len() < 2 {
+        return Ok(None);
+    }
+    let (fin, opcode) = (buf[0] & 0x80 != 0, buf[0] & 0x0f);
+    let masked = buf[1] & 0x80 != 0;
+    let (len, mut at) = match buf[1] & 0x7f {
+        126 if buf.len() >= 4 => (usize::from(u16::from_be_bytes([buf[2], buf[3]])), 4),
+        127 if buf.len() >= 10 => {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&buf[2..10]);
+            (usize::try_from(u64::from_be_bytes(b)).unwrap_or(usize::MAX), 10)
+        }
+        126 | 127 => return Ok(None),
+        n => (usize::from(n), 2),
+    };
+    if !masked || len > 1 << 20 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad websocket frame"));
+    }
+    if buf.len() < at + 4 + len {
+        return Ok(None);
+    }
+    let mask = [buf[at], buf[at + 1], buf[at + 2], buf[at + 3]];
+    at += 4;
+    let payload: Vec<u8> = buf[at..at + len].iter().enumerate().map(|(i, b)| b ^ mask[i % 4]).collect();
+    buf.drain(..at + len);
+    Ok(Some((opcode, fin, payload)))
+}
+
+fn set_size(fd: i32, cols: u16, rows: u16) {
+    let ws = embed::winsize(rows.clamp(2, 300), cols.clamp(2, 500));
+    // SAFETY: fd is the open master side of the hidden terminal.
+    unsafe { libc::ioctl(fd, libc::TIOCSWINSZ as _, &ws) };
+}
+
+/// Once the session is attached here, switch off screen's own bars (the web
+/// page has its own) and make sure the keys are bound.
+fn prepare_session(id: String) {
+    thread::spawn(move || {
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(100));
+            let attached = list_sessions()
+                .is_ok_and(|l| l.iter().any(|s| s.id == id && s.status.contains("Attached")));
+            if attached {
+                let keys = setup::session_keys(setup::config(), true);
+                let mut cmds = vec!["eval", "hardstatus ignore", "caption splitonly"];
+                cmds.extend(keys.iter().map(String::as_str));
+                let _ = screen_x(&id, &cmds);
+                return;
+            }
+        }
+    });
+}
+
+/// Why the terminal ended, for the page: "ended", "next", "prev", "taken"
+/// (opened somewhere else) or "detached".
+fn exit_reason(id: &str) -> &'static str {
+    let Some(sess) = list_sessions().ok().and_then(|l| l.into_iter().find(|s| s.id == id)) else {
+        return "ended";
+    };
+    match screen_query(id, "$MCS_NAV").as_deref() {
+        Some("next") => {
+            let _ = screen_x(id, &["setenv", "MCS_NAV", "none"]);
+            "next"
+        }
+        Some("prev") => {
+            let _ = screen_x(id, &["setenv", "MCS_NAV", "none"]);
+            "prev"
+        }
+        _ if sess.status.contains("Attached") => "taken",
+        _ => "detached",
+    }
+}
+
+fn websocket(server: &Server, mut conn: Conn, req: Request, mut inbuf: Vec<u8>) -> io::Result<()> {
+    let key = req.header("sec-websocket-key");
+    if !server.authed(&req) || !req.same_origin(true) || key.is_empty() {
+        return respond(&mut conn, "403 Forbidden", "text/plain", "", b"forbidden\n");
+    }
+    let id = percent_decode(query_param(&req.query, "id").unwrap_or(""));
+    let Some(id) = known_session(&id) else {
+        return respond(&mut conn, "404 Not Found", "text/plain", "", b"no such session\n");
+    };
+    let num = |k: &str, d: u16| query_param(&req.query, k).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (cols, rows) = (num("cols", 80).clamp(2, 500), num("rows", 24).clamp(2, 300));
+
+    let accept = base64(&Sha1::digest(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()));
+    conn.write_all(
+        format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        )
+        .as_bytes(),
+    )?;
+    conn.flush()?;
+
+    let _ = screen_x(&id, &["setenv", "MCS_NAV", "none"]);
+    let mut cmd = Command::new("screen");
+    cmd.args(["-d", "-r", &id]).env("TERM", "xterm-256color").env_remove("STY");
+    let (mut child, master) = match embed::spawn_in_pty(&mut cmd, rows, cols) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("{{\"type\":\"exit\",\"reason\":\"error\",\"text\":\"{}\"}}", json_escape(&e.to_string()));
+            conn.write_all(&ws_frame(1, msg.as_bytes()))?;
+            return conn.flush();
+        }
+    };
+    prepare_session(id.clone());
+    let pty = master.as_raw_fd();
+    let sock = conn.sock().as_raw_fd();
+    let hang_up = |child: &std::process::Child| {
+        // SAFETY: the child is still ours (not waited for yet).
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
+    };
+
+    let mut out = vec![0u8; 16384];
+    let mut message: Vec<u8> = Vec::new(); // a message split over several frames
+    let mut message_op = 0u8;
+    let mut last_heard = Instant::now();
+    let mut last_ping = Instant::now();
+    let mut eof = conn.drain_ready(&mut inbuf)?;
+    let result: io::Result<bool> = (|| loop {
+        // Frames from the browser.
+        while let Some((opcode, fin, payload)) = ws_parse(&mut inbuf)? {
+            last_heard = Instant::now();
+            match opcode {
+                8 => return Ok(false),
+                9 => {
+                    conn.write_all(&ws_frame(10, &payload))?;
+                    conn.flush()?;
+                }
+                10 => {}
+                0 | 1 | 2 => {
+                    if opcode != 0 {
+                        message.clear();
+                        message_op = opcode;
+                    }
+                    if message.len() + payload.len() > 1 << 20 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "message too large"));
+                    }
+                    message.extend_from_slice(&payload);
+                    if fin && message_op == 2 {
+                        match message.split_first() {
+                            Some((0, keys)) => embed::write_all_fd(pty, keys),
+                            Some((1, [c1, c0, r1, r0])) => set_size(
+                                pty,
+                                u16::from_be_bytes([*c1, *c0]),
+                                u16::from_be_bytes([*r1, *r0]),
+                            ),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad opcode")),
+            }
+        }
+        if eof {
+            return Ok(false);
+        }
+        let mut fds = [
+            libc::pollfd { fd: sock, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: pty, events: libc::POLLIN, revents: 0 },
+        ];
+        // SAFETY: fds is a valid array of two pollfd.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 5000) };
+        if ready > 0 && fds[1].revents != 0 {
+            let n = embed::read_fd(pty, &mut out);
+            if n > 0 {
+                conn.write_all(&ws_frame(2, &out[..n as usize]))?;
+                conn.flush()?;
+            } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return Ok(true); // the session let go of us
+            }
+        }
+        if ready > 0 && fds[0].revents != 0 {
+            eof = conn.pump_in(&mut inbuf)?;
+        }
+        if ready == 0 && child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+        // Keep the connection alive through phones and VPNs, and notice a
+        // browser that silently went away.
+        if last_ping.elapsed() > Duration::from_secs(25) {
+            last_ping = Instant::now();
+            conn.write_all(&ws_frame(9, b""))?;
+            conn.flush()?;
+        }
+        if last_heard.elapsed() > Duration::from_secs(90) {
+            return Ok(false);
+        }
+    })();
+
+    match result {
+        Ok(true) => {
+            let _ = child.wait();
+            let msg = format!("{{\"type\":\"exit\",\"reason\":\"{}\"}}", exit_reason(&id));
+            let _ = conn.write_all(&ws_frame(1, msg.as_bytes()));
+            let _ = conn.write_all(&ws_frame(8, &1000u16.to_be_bytes()));
+            let _ = conn.flush();
+        }
+        _ => {
+            // The browser went away: let go of the session, it keeps running.
+            hang_up(&child);
+            drop(master);
+            let _ = child.wait();
+        }
+    }
+    Ok(())
+}
+
+// ───────────────────────────── certificate ─────────────────────────────
+
+fn hostname() -> String {
+    fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+/// This machine's addresses (IPv4), for the certificate and for showing links.
+fn local_addresses() -> Vec<String> {
+    output_within(Command::new("hostname").arg("-I"), COMMAND_LIMIT)
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .filter(|a| a.parse::<std::net::Ipv4Addr>().is_ok())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Create a self-signed certificate with the `openssl` program. It names this
+/// machine's host name and addresses plus `extra` (names or addresses), and
+/// may be installed on a phone as a trusted certificate.
+fn make_cert(extra: &[String]) -> Result<Vec<String>, String> {
+    let host = hostname();
+    let mut names: Vec<String> = vec!["localhost".into(), "127.0.0.1".into()];
+    if !host.is_empty() {
+        names.push(host.clone());
+        names.push(format!("{host}.local"));
+    }
+    names.extend(local_addresses());
+    names.extend(extra.iter().cloned());
+    names.sort();
+    names.dedup();
+    let valid = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c));
+    if let Some(bad) = names.iter().find(|n| !valid(n)) {
+        return Err(format!("'{bad}' is not a host name or address"));
+    }
+    let san: Vec<String> = names
+        .iter()
+        .map(|n| if n.parse::<IpAddr>().is_ok() { format!("IP:{n}") } else { format!("DNS:{n}") })
+        .collect();
+    fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    let key_tmp = key_path().with_extension("tmp");
+    write_private(&key_tmp, b"").map_err(|e| e.to_string())?;
+    let out = Command::new("openssl")
+        .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"])
+        .args(["-days", "820", "-subj", &format!("/CN=mcscreen {host}")])
+        .args(["-addext", &format!("subjectAltName={}", san.join(","))])
+        .args(["-addext", "basicConstraints=critical,CA:TRUE"])
+        .args(["-addext", "keyUsage=critical,digitalSignature,keyCertSign"])
+        .args(["-addext", "extendedKeyUsage=serverAuth"])
+        .arg("-keyout")
+        .arg(&key_tmp)
+        .arg("-out")
+        .arg(cert_path())
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run openssl ({e}). Install it (e.g. sudo apt install openssl) or use:  mcscreen --web on --no-tls"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&key_tmp);
+        return Err(format!("openssl failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let _ = fs::set_permissions(&key_tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&key_tmp, key_path()).map_err(|e| e.to_string())?;
+    Ok(names)
+}
+
+// ───────────────────────────── the service ─────────────────────────────
+
+fn unit_path() -> PathBuf {
+    env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".config"))
+        .join("systemd/user")
+        .join(UNIT)
+}
+
+fn systemctl(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run systemctl: {e}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if out.status.success() {
+        Ok(text.trim().to_string())
+    } else {
+        Err(text.trim().to_string())
+    }
+}
+
+/// Restart the service if it is running (after an update or a settings change).
+pub fn restart_if_running() {
+    if unit_path().exists() {
+        let _ = systemctl(&["try-restart", UNIT]);
+    }
+}
+
+fn read_password() -> Result<String, String> {
+    if let Ok(p) = env::var("MCSCREEN_WEB_PASSWORD") {
+        return Ok(p);
+    }
+    // SAFETY: plain termios calls on stdin with a valid struct.
+    let ask = |prompt: &str| -> Result<String, String> {
+        eprint!("{prompt}");
+        let mut term: libc::termios = unsafe { std::mem::zeroed() };
+        let is_tty = unsafe { libc::tcgetattr(0, &mut term) } == 0;
+        if is_tty {
+            let mut quiet = term;
+            quiet.c_lflag &= !libc::ECHO;
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) };
+        }
+        let mut line = String::new();
+        let read = io::stdin().lock().read_line(&mut line);
+        if is_tty {
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, &term) };
+            eprintln!();
+        }
+        read.map_err(|e| e.to_string())?;
+        Ok(line.trim_end_matches(['\n', '\r']).to_string())
+    };
+    let first = ask("Choose a password for the web interface: ")?;
+    if first.chars().count() < 8 {
+        return Err("the password needs at least 8 characters".into());
+    }
+    if ask("Type it again: ")? != first {
+        return Err("the two passwords differ".into());
+    }
+    Ok(first)
+}
+
+fn print_links(c: &WebConfig) {
+    let scheme = if c.tls { "https" } else { "http" };
+    let addrs = if c.bind == "0.0.0.0" { local_addresses() } else { vec![c.bind.clone()] };
+    println!("Open it in a browser:");
+    for a in &addrs {
+        println!("    {scheme}://{a}:{}", c.port);
+    }
+    if c.tls {
+        println!(
+            "The browser will warn about the self-signed certificate; accept it once.\n\
+             To install the page as an app, the phone must trust the certificate first:\n\
+             download it from  {scheme}://<address>:{}/cert  and install it as a\n\
+             CA certificate (Android: Settings > Security > Install a certificate).",
+            c.port
+        );
+    }
+}
+
+fn on(args: &[String]) -> i32 {
+    let mut c = load_config();
+    let mut service = true;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--port" => match it.next().and_then(|p| p.parse().ok()) {
+                Some(p) => c.port = p,
+                None => {
+                    eprintln!("mcscreen: --port needs a number");
+                    return 2;
+                }
+            },
+            "--bind" => match it.next().filter(|b| b.parse::<IpAddr>().is_ok()) {
+                Some(b) => c.bind = b.clone(),
+                None => {
+                    eprintln!("mcscreen: --bind needs an address, e.g. --bind 10.0.0.1");
+                    return 2;
+                }
+            },
+            "--no-tls" => c.tls = false,
+            "--no-service" => service = false,
+            "--tls" => c.tls = true,
+            other => {
+                eprintln!("mcscreen: unknown option '{other}' (use --port N, --bind ADDRESS, --no-tls)");
+                return 2;
+            }
+        }
+    }
+    if c.password.is_empty() {
+        match read_password().and_then(|p| hash_password(&p).map_err(|e| e.to_string())) {
+            Ok(h) => c.password = h,
+            Err(e) => {
+                eprintln!("mcscreen: {e}");
+                return 1;
+            }
+        }
+    }
+    if unhex(&c.secret).is_none_or(|s| s.len() < 16) {
+        match random_bytes(32) {
+            Ok(s) => c.secret = hex(&s),
+            Err(e) => {
+                eprintln!("mcscreen: cannot read /dev/urandom: {e}");
+                return 1;
+            }
+        }
+    }
+    if c.tls && !(cert_path().exists() && key_path().exists()) {
+        match make_cert(&[]) {
+            Ok(names) => println!("Certificate created for: {}", names.join(", ")),
+            Err(e) => {
+                eprintln!("mcscreen: {e}");
+                return 1;
+            }
+        }
+    }
+    if let Err(e) = save_config(&c) {
+        eprintln!("mcscreen: cannot write {}: {e}", web_path().display());
+        return 1;
+    }
+    if !service {
+        println!("Settings saved. Start the server yourself with:  mcscreen --web run");
+        print_links(&c);
+        return 0;
+    }
+    let exe = match env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("mcscreen: {e}");
+            return 1;
+        }
+    };
+    // KillMode=process: stopping or restarting the service must never take
+    // down screen sessions that were created from the web page.
+    let unit = format!(
+        "[Unit]\nDescription=mcscreen web interface\nAfter=network-online.target\n\n\
+         [Service]\nExecStart={} --web run\nRestart=on-failure\nRestartSec=3\nKillMode=process\n\n\
+         [Install]\nWantedBy=default.target\n",
+        exe.display()
+    );
+    let path = unit_path();
+    let written = path.parent().map(fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| fs::write(&path, unit));
+    if let Err(e) = written {
+        eprintln!("mcscreen: cannot write {}: {e}", path.display());
+        return 1;
+    }
+    let started = systemctl(&["daemon-reload"])
+        .and_then(|_| systemctl(&["enable", UNIT]))
+        .and_then(|_| systemctl(&["restart", UNIT]));
+    if let Err(e) = started {
+        eprintln!(
+            "mcscreen: could not start the service with systemd ({e}).\n\
+             You can run it by hand instead:  mcscreen --web run"
+        );
+        return 1;
+    }
+    // Without "linger" the service (and sessions made from the web page)
+    // would stop when you log out, and would not start at boot.
+    let user = env::var("USER").unwrap_or_default();
+    let linger = Command::new("loginctl").args(["enable-linger", &user]).stdin(Stdio::null()).output();
+    if !linger.is_ok_and(|o| o.status.success()) {
+        eprintln!(
+            "mcscreen: note - could not enable start-at-boot. Run once:\n    sudo loginctl enable-linger {user}"
+        );
+    }
+    println!("The web interface is running (port {}).", c.port);
+    print_links(&c);
+    0
+}
+
+fn off() -> i32 {
+    let path = unit_path();
+    if !path.exists() {
+        println!("The web interface is not enabled.");
+        return 0;
+    }
+    let _ = systemctl(&["disable", "--now", UNIT]);
+    let _ = fs::remove_file(&path);
+    let _ = systemctl(&["daemon-reload"]);
+    println!("The web interface is stopped and disabled. Your sessions keep running.");
+    0
+}
+
+/// Stop the service and remove its unit, quietly (for `--uninstall`).
+pub fn remove_service() -> io::Result<bool> {
+    let path = unit_path();
+    if !path.exists() {
+        return Ok(false);
+    }
+    let _ = systemctl(&["disable", "--now", UNIT]);
+    fs::remove_file(&path)?;
+    let _ = systemctl(&["daemon-reload"]);
+    Ok(true)
+}
+
+fn status() -> i32 {
+    let c = load_config();
+    if !unit_path().exists() {
+        println!("The web interface is not enabled. Enable it with:  mcscreen --web on");
+        return 0;
+    }
+    let active = systemctl(&["is-active", UNIT]).unwrap_or_else(|e| e);
+    println!("Service: {active}");
+    print_links(&c);
+    0
+}
+
+fn password() -> i32 {
+    let mut c = load_config();
+    let made = read_password()
+        .and_then(|p| hash_password(&p).map_err(|e| e.to_string()))
+        .and_then(|h| random_bytes(32).map(|s| (h, s)).map_err(|e| e.to_string()));
+    match made {
+        Ok((h, secret)) => {
+            c.password = h;
+            // A new signing key signs everybody out.
+            c.secret = hex(&secret);
+        }
+        Err(e) => {
+            eprintln!("mcscreen: {e}");
+            return 1;
+        }
+    }
+    if let Err(e) = save_config(&c) {
+        eprintln!("mcscreen: cannot write {}: {e}", web_path().display());
+        return 1;
+    }
+    restart_if_running();
+    println!("Password changed. Everyone has to sign in again.");
+    0
+}
+
+fn cert(extra: &[String]) -> i32 {
+    match make_cert(extra) {
+        Ok(names) => {
+            println!("New certificate created for: {}", names.join(", "));
+            println!("Devices that trusted the old certificate need the new one.");
+            restart_if_running();
+            0
+        }
+        Err(e) => {
+            eprintln!("mcscreen: {e}");
+            1
+        }
+    }
+}
+
+pub const USAGE: &str = "\
+mcscreen --web on [--port N] [--bind ADDRESS] [--no-tls] [--no-service]
+                        enable the web interface (asks for a password the first time);
+                        --no-service only saves the settings (no systemd)
+mcscreen --web off      stop and disable it
+mcscreen --web status   is it running, and at which addresses
+mcscreen --web password change the password
+mcscreen --web cert [NAME...]
+                        new certificate; extra host names or addresses can be added
+mcscreen --web run      run the server in the foreground (what the service does)
+";
+
+/// `mcscreen --web ...`
+pub fn main(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some("on") => on(&args[1..]),
+        Some("off") => off(),
+        Some("run") => run(),
+        Some("status") => status(),
+        Some("password") | Some("passwd") => password(),
+        Some("cert") => cert(&args[1..]),
+        _ => {
+            eprint!("{USAGE}");
+            2
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passwords_and_tokens() {
+        let stored = hash_password("correct horse").unwrap();
+        assert!(check_password(&stored, "correct horse"));
+        assert!(!check_password(&stored, "correct horsf"));
+        assert!(!check_password("garbage", "x"));
+        let secret = b"0123456789abcdef0123456789abcdef";
+        let token = make_token(secret);
+        assert!(token_valid(secret, &token));
+        assert!(!token_valid(b"another secret key!!", &token));
+        let old = format!("1.{}", sign(secret, "1"));
+        assert!(!token_valid(secret, &old));
+        let (expiry, sig) = token.split_once('.').unwrap();
+        assert!(!token_valid(secret, &format!("{}9.{sig}", expiry)));
+    }
+
+    #[test]
+    fn websocket_frames() {
+        assert_eq!(base64(b"any carnal pleas"), "YW55IGNhcm5hbCBwbGVhcw==");
+        // The example from RFC 6455.
+        let accept = base64(&Sha1::digest(b"dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+        assert_eq!(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        // Masked "Hello" from the RFC.
+        let mut buf = vec![0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58, 0xff];
+        assert_eq!(ws_parse(&mut buf).unwrap(), Some((1, true, b"Hello".to_vec())));
+        assert_eq!(buf, [0xff]);
+        let mut part = vec![0x82, 0x85, 0x37];
+        assert_eq!(ws_parse(&mut part).unwrap(), None);
+        assert!(ws_parse(&mut vec![0x81, 0x05, b'H', b'e', b'l', b'l', b'o']).is_err());
+        assert_eq!(ws_frame(2, &[7; 200])[..4], [0x82, 126, 0, 200]);
+    }
+
+    #[test]
+    fn small_json_and_queries() {
+        assert_eq!(json_str(r#"{"id":"12.a","name":"x \"y\" é"}"#, "name").as_deref(), Some("x \"y\" é"));
+        assert_eq!(json_str(r#"{"id" : "12.a"}"#, "id").as_deref(), Some("12.a"));
+        assert_eq!(json_str(r#"{"id":5}"#, "id"), None);
+        assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
+        assert_eq!(query_param("id=1.a&cols=80", "cols"), Some("80"));
+        assert_eq!(percent_decode("12.a%20b%2Fc"), "12.a b/c");
+    }
+}

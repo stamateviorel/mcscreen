@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Functional test of `mcscreen --web run`: HTTPS API and a terminal over WebSocket.
+
+usage: webtest.py <port> <ca-cert.pem> <password>
+The server must already be running on 127.0.0.1:<port> against a private
+SCREENDIR (inherited from the environment, used here to cross-check).
+"""
+import base64, http.client, json, os, socket, ssl, struct, subprocess, sys, time
+
+PORT, CA, PASSWORD = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+HOST = f"127.0.0.1:{PORT}"
+ctx = ssl.create_default_context(cafile=CA)
+passed = failed = 0
+
+
+def check(name, cond, extra=""):
+    global passed, failed
+    if cond:
+        passed += 1
+        print(f"PASS  {name}")
+    else:
+        failed += 1
+        print(f"FAIL  {name} {extra}")
+
+
+def req(method, path, body=None, cookie=None, origin=None, raw=False):
+    c = http.client.HTTPSConnection("127.0.0.1", PORT, context=ctx, timeout=10)
+    h = {}
+    if body is not None:
+        body = json.dumps(body)
+        h["Content-Type"] = "application/json"
+    if cookie:
+        h["Cookie"] = cookie
+    if origin:
+        h["Origin"] = origin
+    c.request(method, path, body=body, headers=h)
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    return r, (data if raw else data.decode("utf-8", "replace"))
+
+
+def screen_ls():
+    return subprocess.run(["screen", "-ls"], capture_output=True, text=True).stdout
+
+
+class WS:
+    def __init__(self, path, cookie, origin=f"https://{HOST}"):
+        s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+        self.s = ctx.wrap_socket(s, server_hostname="127.0.0.1")
+        key = base64.b64encode(os.urandom(16)).decode()
+        head = f"GET {path} HTTP/1.1\r\nHost: {HOST}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" \
+               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+        if origin:
+            head += f"Origin: {origin}\r\n"
+        if cookie:
+            head += f"Cookie: {cookie}\r\n"
+        self.s.sendall((head + "\r\n").encode())
+        self.buf = b""
+        while b"\r\n\r\n" not in self.buf:
+            d = self.s.recv(4096)
+            if not d:
+                break
+            self.buf += d
+        head, _, self.buf = self.buf.partition(b"\r\n\r\n")
+        self.status = int(head.split(b" ")[1])
+        self.out = b""      # terminal output
+        self.texts = []     # control messages
+        self.closed = False
+
+    def send(self, payload, opcode=2):
+        mask = os.urandom(4)
+        n = len(payload)
+        head = bytes([0x80 | opcode])
+        if n < 126:
+            head += bytes([0x80 | n])
+        elif n < 65536:
+            head += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        self.s.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def keys(self, text):
+        self.send(b"\x00" + text.encode())
+
+    def resize(self, cols, rows):
+        self.send(b"\x01" + struct.pack(">HH", cols, rows))
+
+    def pump(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end and not self.closed:
+            self.s.settimeout(max(0.01, end - time.time()))
+            try:
+                d = self.s.recv(65536)
+            except (socket.timeout, ssl.SSLWantReadError):
+                continue
+            except OSError:
+                self.closed = True
+                break
+            if not d:
+                self.closed = True
+                break
+            self.buf += d
+            self._frames()
+
+    def _frames(self):
+        while len(self.buf) >= 2:
+            op, n, at = self.buf[0] & 15, self.buf[1] & 127, 2
+            if n == 126:
+                if len(self.buf) < 4: return
+                n, at = struct.unpack(">H", self.buf[2:4])[0], 4
+            elif n == 127:
+                if len(self.buf) < 10: return
+                n, at = struct.unpack(">Q", self.buf[2:10])[0], 10
+            if len(self.buf) < at + n: return
+            payload, self.buf = self.buf[at:at + n], self.buf[at + n:]
+            if op == 2: self.out += payload
+            elif op == 1: self.texts.append(payload.decode())
+            elif op == 9: self.send(payload, 10)
+            elif op == 8: self.closed = True
+
+    def wait_for(self, needle, seconds=8):
+        end = time.time() + seconds
+        while needle.encode() not in self.out and time.time() < end and not self.closed:
+            self.pump(0.1)
+        return needle.encode() in self.out
+
+    def close(self):
+        try:
+            self.send(b"", 8)
+            self.s.close()
+        except OSError:
+            pass
+
+
+# ── static files and headers ──
+r, body = req("GET", "/")
+check("page is served over HTTPS with a verified certificate", r.status == 200 and "<title>mcscreen</title>" in body)
+check("security headers present", "default-src 'self'" in (r.getheader("Content-Security-Policy") or "") and r.getheader("X-Frame-Options") == "DENY")
+for path, marker in [("/app.js", "startApp"), ("/app.css", "--accent"), ("/vendor/xterm.js", "Terminal"),
+                     ("/vendor/addon-fit.js", "FitAddon"), ("/vendor/xterm.css", ".xterm"), ("/manifest.webmanifest", '"standalone"')]:
+    r, body = req("GET", path)
+    check(f"asset {path}", r.status == 200 and marker in body)
+r, body = req("GET", "/sw.js")
+check("service worker carries the version", r.status == 200 and "__VERSION__" not in body and "mcscreen-0." in body)
+r, data = req("GET", "/icon-512.png", raw=True)
+check("icon is a PNG", data[:4] == b"\x89PNG" and r.getheader("Content-Type") == "image/png")
+r, body = req("GET", "/cert")
+check("certificate can be downloaded", r.status == 200 and "BEGIN CERTIFICATE" in body and "PRIVATE" not in body)
+r, _ = req("GET", "/../../etc/passwd")
+check("unknown paths give 404", r.status == 404)
+r, _ = req("GET", "/web-key.pem")
+check("key file is not served", r.status == 404)
+
+# ── login ──
+r, _ = req("GET", "/api/sessions")
+check("sessions need a login", r.status == 401)
+r, _ = req("POST", "/api/new", {"name": "hack"})
+check("creating needs a login", r.status == 401 and ".hack" not in screen_ls())
+r, _ = req("POST", "/api/login", {"password": "wrong"})
+check("wrong password refused", r.status == 401 and not r.getheader("Set-Cookie"))
+r, _ = req("POST", "/api/login", {"password": PASSWORD}, origin="https://evil.example")
+check("login from another site refused", r.status == 403)
+r, _ = req("POST", "/api/login", {"password": PASSWORD}, origin=f"https://{HOST}")
+setc = r.getheader("Set-Cookie") or ""
+check("right password accepted", r.status == 200 and setc.startswith("mcs="))
+check("cookie is HttpOnly, Secure, SameSite=Strict", all(x in setc for x in ("HttpOnly", "Secure", "SameSite=Strict")))
+cookie = setc.split(";")[0]
+r, _ = req("GET", "/api/sessions", cookie=cookie[:-2] + "00")
+check("tampered cookie refused", r.status == 401)
+exp = cookie.split("=")[1].split(".")
+r, _ = req("GET", "/api/sessions", cookie=f"mcs={int(exp[0]) + 1000}.{exp[1]}")
+check("cookie with changed expiry refused", r.status == 401)
+r, body = req("GET", "/api/me", cookie=cookie)
+check("signed in", r.status == 200 and '"version"' in body)
+
+# ── sessions ──
+r, body = req("POST", "/api/new", {"name": "alpha"}, cookie=cookie, origin=f"https://{HOST}")
+a = json.loads(body).get("id", "")
+check("create session", r.status == 200 and a.endswith(".alpha") and a in screen_ls(), body)
+r, body = req("POST", "/api/new", {"name": "beta"}, cookie=cookie)
+b = json.loads(body).get("id", "")
+for bad in ["", "-x", "two words", "x" * 80]:
+    r, _ = req("POST", "/api/new", {"name": bad}, cookie=cookie)
+    check(f"bad session name {bad[:10]!r} refused", r.status == 400)
+r, _ = req("POST", "/api/new", {"name": "csrf"}, cookie=cookie, origin="https://evil.example")
+check("request from another site refused even when signed in", r.status == 403 and ".csrf" not in screen_ls())
+r, body = req("GET", "/api/sessions", cookie=cookie)
+lst = json.loads(body)
+check("session list", sorted(s["name"] for s in lst) == ["alpha", "beta"] and all(not s["attached"] for s in lst), body)
+r, _ = req("POST", "/api/kill", {"id": "1.nosuch; rm -rf /"}, cookie=cookie)
+check("unknown session id refused", r.status == 400)
+
+# ── terminal ──
+w = WS("/ws?id=" + a, None)
+check("terminal without login refused", w.status == 403)
+w = WS("/ws?id=" + a, cookie, origin="https://evil.example")
+check("terminal from another site refused", w.status == 403)
+w = WS("/ws?id=" + a, cookie, origin=None)
+check("terminal without origin refused", w.status == 403)
+w = WS("/ws?id=9999.nosuch", cookie)
+check("terminal for unknown session refused", w.status == 404)
+
+w = WS(f"/ws?id={a}&cols=90&rows=30", cookie)
+check("terminal opens", w.status == 101)
+w.pump(1.0)
+w.keys("echo web-$((6*7)); stty size\r")
+check("typing reaches the session and output comes back", w.wait_for("web-42"))
+check("terminal has the requested size (30 rows x 90)", w.wait_for("30 90"))
+check("session shows as attached", f"{a}\t" in screen_ls() and "Attached" in [l for l in screen_ls().splitlines() if a in l][0])
+w.resize(120, 40)
+w.keys("clear; stty size\r")
+check("resize follows (40 x 120)", w.wait_for("40 120"))
+time.sleep(1.2)
+w.out = b""
+w.keys("clear\r")
+w.pump(1.0)
+check("screen's own bars are switched off for the web view", b"F12 Menu" not in w.out and b"Sessions:" not in w.out)
+r, _ = req("POST", "/api/tab", {"id": a, "action": "new"}, cookie=cookie)
+time.sleep(0.6)
+r2, body = req("GET", "/api/sessions", cookie=cookie)
+tabs = [s["tabs"] for s in json.loads(body) if s["id"] == a][0]
+check("new tab", r.status == 200 and len(tabs) == 2, body)
+big = "".join(f"line-{i:04d}-abcdefghijklmnopqrstuvwxyz\n" for i in range(300))
+w.keys("cat > paste.txt\r")
+w.pump(0.5)
+w.send(b"\x00" + big.replace("\n", "\r").encode())
+w.keys("\x04")
+got, end = "", time.time() + 8
+while got != big and time.time() < end:   # the shell writes the file a moment later
+    w.pump(0.3)
+    got = open("paste.txt").read() if os.path.exists("paste.txt") else ""
+check("large paste arrives whole", got == big, f"{len(got)} of {len(big)} bytes")
+w.out = b""
+w.keys("seq 1 60000; echo flood-$((1+1))\r")
+check("large output arrives", w.wait_for("flood-2", 20) and b"59999" in w.out)
+
+# second view of the same session takes it over
+w2 = WS(f"/ws?id={a}&cols=80&rows=24", cookie)
+w.pump(3.0)
+check("opening the session elsewhere tells the first view", w.closed and any('"taken"' in t for t in w.texts), str(w.texts))
+w2.pump(0.5)
+w2.keys("echo second-view\r")
+check("second view works", w2.wait_for("second-view"))
+# F4 inside the session asks for the next session
+w2.keys("\x01.")
+w2.pump(3.0)
+check("Ctrl-a . reports 'next' to the page", w2.closed and any('"next"' in t for t in w2.texts), str(w2.texts))
+
+# two different sessions at once
+wa = WS(f"/ws?id={a}&cols=80&rows=24", cookie)
+wb = WS(f"/ws?id={b}&cols=80&rows=24", cookie)
+wa.pump(0.5); wb.pump(0.5)
+wa.keys("echo in-A\r"); wb.keys("echo in-B\r")
+check("two sessions open at the same time", wa.wait_for("in-A") and wb.wait_for("in-B") and b"in-B" not in wa.out)
+# closing the browser tab releases the session, which keeps running
+wb.close()
+time.sleep(1.5)
+line = [l for l in screen_ls().splitlines() if b in l]
+check("closing the view detaches, session keeps running", bool(line) and "Detached" in line[0], str(line))
+# the session ends
+wa.keys("exit\r"); wa.pump(0.5); wa.keys("exit\r")
+wa.pump(3.0)
+check("ending the session tells the page", wa.closed and any('"ended"' in t for t in wa.texts), str(wa.texts))
+
+r, _ = req("POST", "/api/rename", {"id": b, "name": "gamma"}, cookie=cookie)
+check("rename", r.status == 200 and ".gamma" in screen_ls())
+g = [s["id"] for s in json.loads(req("GET", "/api/sessions", cookie=cookie)[1])][0]
+r, _ = req("POST", "/api/kill", {"id": g}, cookie=cookie)
+time.sleep(0.5)
+check("kill", r.status == 200 and ".gamma" not in screen_ls())
+
+# ── wrong passwords are slowed down, then blocked ──
+codes = [req("POST", "/api/login", {"password": f"guess{i}"})[0].status for i in range(6)]
+check("repeated wrong passwords get blocked", codes[-1] == 429, str(codes))
+r, _ = req("POST", "/api/login", {"password": PASSWORD})
+check("...including the right one, for a while", r.status == 429)
+r, _ = req("GET", "/api/me", cookie=cookie)
+check("existing logins keep working meanwhile", r.status == 200)
+r, _ = req("POST", "/api/logout", {}, cookie=cookie)
+check("sign out clears the cookie", "Max-Age=0" in (r.getheader("Set-Cookie") or ""))
+
+print(f"\nRESULT: {passed} passed, {failed} failed")
+sys.exit(1 if failed else 0)

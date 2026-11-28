@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>mcscreen</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/vendor/xterm.css">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+<form id="login" hidden autocomplete="on">
+  <h1>mcscreen</h1>
+  <input id="password" type="password" autocomplete="current-password" placeholder="Password" required>
+  <button type="submit">Sign in</button>
+  <p id="login-error" role="alert"></p>
+</form>
+
+<div id="app" hidden>
+  <header id="top">
+    <div id="chips" role="tablist" aria-label="Sessions"></div>
+    <button id="add" type="button" title="New session" aria-label="New session">+</button>
+    <button id="more" type="button" title="Menu" aria-label="Menu">&#8942;</button>
+  </header>
+
+  <main id="terms">
+    <div id="empty">
+      <p id="empty-text">No session open.</p>
+      <button id="empty-new" type="button">New session</button>
+    </div>
+    <div id="overlay" hidden>
+      <p id="overlay-text"></p>
+      <button id="overlay-btn" type="button"></button>
+    </div>
+  </main>
+
+  <footer id="keys" aria-label="Keys">
+    <button type="button" data-seq="esc">Esc</button>
+    <button type="button" data-seq="tab">Tab</button>
+    <button type="button" data-mod="ctrl">Ctrl</button>
+    <button type="button" data-mod="alt">Alt</button>
+    <button type="button" data-seq="left" aria-label="Left">&#9664;</button>
+    <button type="button" data-seq="down" aria-label="Down">&#9660;</button>
+    <button type="button" data-seq="up" aria-label="Up">&#9650;</button>
+    <button type="button" data-seq="right" aria-label="Right">&#9654;</button>
+    <button type="button" data-seq="pgup">PgUp</button>
+    <button type="button" data-seq="pgdn">PgDn</button>
+    <button type="button" data-seq="home">Home</button>
+    <button type="button" data-seq="end">End</button>
+    <button type="button" data-tab="prev" class="tabkey">&lsaquo;Tab</button>
+    <button type="button" data-tab="next" class="tabkey">Tab&rsaquo;</button>
+    <button type="button" data-tab="new" class="tabkey">+Tab</button>
+  </footer>
+</div>
+
+<dialog id="menu">
+  <div class="sheet">
+    <p id="menu-title"></p>
+    <button type="button" data-act="newtab">New tab in this session</button>
+    <button type="button" data-act="rename">Rename session</button>
+    <button type="button" data-act="close">Close this view (session keeps running)</button>
+    <button type="button" data-act="kill" class="danger">Kill session</button>
+    <hr>
+    <button type="button" data-act="copy">Copy screen text</button>
+    <button type="button" data-act="paste">Paste</button>
+    <div class="row">
+      <span>Text size</span>
+      <button type="button" data-act="smaller" aria-label="Smaller text">A&minus;</button>
+      <button type="button" data-act="bigger" aria-label="Bigger text">A+</button>
+    </div>
+    <label class="row"><span>Keep several sessions open</span><input id="multi" type="checkbox"></label>
+    <hr>
+    <a id="cert-link" href="/cert">Download certificate (to install as app)</a>
+    <button type="button" data-act="logout">Sign out</button>
+    <button type="button" data-act="dismiss" class="quiet">Close menu</button>
+    <p id="version"></p>
+  </div>
+</dialog>
+
+<dialog id="ask">
+  <form class="sheet" method="dialog">
+    <p id="ask-title"></p>
+    <input id="ask-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="64">
+    <textarea id="ask-text" readonly hidden></textarea>
+    <p id="ask-error" role="alert"></p>
+    <div class="row">
+      <button type="button" id="ask-cancel" class="quiet">Cancel</button>
+      <button type="submit" id="ask-ok">OK</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/vendor/xterm.js"></script>
+<script src="/vendor/addon-fit.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
