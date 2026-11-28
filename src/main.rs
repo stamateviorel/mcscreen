@@ -36,17 +36,83 @@ const MAX_NAME_LEN: usize = 64;
 /// Panel background. Black instead of the classic mc blue (easier on the eyes).
 const BG: Color = Color::Black;
 
-/// Top bar and keys pushed into a session right before attaching, so sessions
-/// started before ~/.screenrc was set up (or outside mcscreen) get them too.
+/// Keys pushed into a session when it is opened, so sessions started before
+/// ~/.screenrc was set up (or outside mcscreen) get them too.
+/// F3/F4 leave a note in the session's environment and detach; mcscreen reads
+/// the note and attaches the previous/next session straight away.
 /// Keep in sync with install-screenrc.sh.
-const SESSION_SETUP: [&str; 6] = [
-    "hardstatus alwaysfirstline",
-    "hardstatus string '%{= ck} mcscreen %{= kc} %S %{= kw}%-w%{= ck} %n %t %{= kw}%+w %=%{= kc}F2 New  F3 Prev  F4 Next  %{= ck} F12 Back '",
+const SESSION_KEYS: [&str; 6] = [
     "bindkey -k k2 screen",
-    "bindkey -k k3 prev",
-    "bindkey -k k4 next",
-    "bindkey -k F2 detach",
+    "bindkey -k k3 eval 'setenv MCS_NAV prev' detach",
+    "bindkey -k k4 eval 'setenv MCS_NAV next' detach",
+    "bindkey -k k5 prev",
+    "bindkey -k k6 next",
+    "bindkey -k F2 eval 'setenv MCS_NAV none' detach",
 ];
+
+/// Top bar for a session: all sessions (current one highlighted), then the
+/// tabs of this session, then key hints.
+fn bar_string(names: &[(String, bool)]) -> String {
+    let mut bar = String::from("%{= kc} mcscreen %{= kw}");
+    for (name, current) in names {
+        let safe: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "-_.+@:".contains(c) {
+                    c
+                } else {
+                    '?'
+                }
+            })
+            .collect();
+        if *current {
+            bar.push_str(&format!("%{{= ck}} {safe} %{{= kw}}"));
+        } else {
+            bar.push_str(&format!(" {safe} "));
+        }
+    }
+    bar.push_str(
+        "%{= kc} | %{= kw}%-w%{= kW}[%n %t]%{= kw}%+w \
+         %=%{= kc}F3/F4 Session  F2 +Tab  F5/F6 Tab %{= ck} F12 Menu ",
+    );
+    bar
+}
+
+/// Once the session `target` (id or name) has a display, give it the top bar
+/// and keys. (Sending `hardstatus alwaysfirstline` to a session with no
+/// display makes screen drop the window's visible text, so wait for
+/// "Attached".)
+fn spawn_setup(target: String, bar: String) {
+    thread::spawn(move || {
+        for _ in 0..30 {
+            thread::sleep(Duration::from_millis(100));
+            let Ok(list) = list_sessions() else { continue };
+            let found = list
+                .iter()
+                .find(|s| (s.id == target || s.name == target) && s.status.contains("Attached"));
+            if let Some(s) = found {
+                let status = format!("hardstatus string '{bar}'");
+                let mut setup = vec!["eval", "hardstatus alwaysfirstline", status.as_str()];
+                setup.extend(SESSION_KEYS);
+                let _ = screen_x(&s.id, &setup);
+                return;
+            }
+        }
+    });
+}
+
+/// Ask a session to echo a string (`screen -S <id> -Q echo <what>`).
+/// None when the session is gone.
+fn screen_query(id: &str, what: &str) -> Option<String> {
+    let out = Command::new("screen")
+        .args(["-S", id, "-Q", "echo", what])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
 
 const HELP: &str = "\
 mcscreen - Midnight Commander-style manager for GNU screen sessions
@@ -69,7 +135,9 @@ KEYS:
                    the wheel scrolls the list
 
 INSIDE A SESSION (configured in ~/.screenrc):
-    F2  new tab    F3  previous tab    F4  next tab    F12  detach -> mcscreen
+    F3 / F4   previous / next session (jumps straight to it)
+    F12       back to the mcscreen menu
+    F2        new tab        F5 / F6   previous / next tab
 ";
 
 // ───────────────────────────── screen plumbing ─────────────────────────────
@@ -431,54 +499,116 @@ impl App {
             self.error("No session selected");
             return Ok(());
         };
-        if self.own_sty.as_deref() == Some(sess.id.as_str()) {
-            self.error("mcscreen is running inside that session - cannot attach to itself");
-            return Ok(());
-        }
-        // -x attaches whether or not the session is already attached elsewhere.
-        // Push the top bar and keys into the session once it has a display.
-        // (Sending `hardstatus alwaysfirstline` to a session with no display
-        // makes screen drop the window's visible text, so wait for "Attached".)
-        let id = sess.id.clone();
-        thread::spawn(move || {
-            for _ in 0..30 {
-                thread::sleep(Duration::from_millis(100));
-                let Ok(list) = list_sessions() else { continue };
-                match list.iter().find(|s| s.id == id) {
-                    Some(s) if s.status.contains("Attached") => {
-                        let mut setup = vec!["eval"];
-                        setup.extend(SESSION_SETUP);
-                        let _ = screen_x(&id, &setup);
-                        return;
-                    }
-                    Some(_) => {}
-                    None => return,
+        self.attach_chain(term, sess)
+    }
+
+    fn is_own(&self, sess: &Session) -> bool {
+        self.own_sty.as_deref() == Some(sess.id.as_str())
+    }
+
+    fn bar_for(&self, current_pid: &str) -> String {
+        let names: Vec<(String, bool)> = self
+            .sessions
+            .iter()
+            .map(|s| (s.name.clone(), s.pid == current_pid))
+            .collect();
+        bar_string(&names)
+    }
+
+    /// Attach to `sess`; while the user leaves with F3/F4, hop straight to
+    /// the previous/next session without showing the manager in between.
+    fn attach_chain(&mut self, term: &mut Term, mut sess: Session) -> io::Result<()> {
+        loop {
+            if self.is_own(&sess) {
+                self.error("mcscreen is running inside that session - cannot attach to itself");
+                break;
+            }
+            let _ = screen_x(&sess.id, &["setenv", "MCS_NAV", "none"]);
+            spawn_setup(sess.id.clone(), self.bar_for(&sess.pid));
+            // -x attaches whether or not the session is already attached elsewhere.
+            match run_foreground(term, Command::new("screen").args(["-x", &sess.id]))? {
+                Ok(st) if st.success() => self.info(format!("Returned from {}", sess.id)),
+                Ok(st) => {
+                    self.error(format!("screen -x {} exited with {}", sess.id, st));
+                    break;
+                }
+                Err(e) => {
+                    self.error(format!("cannot run screen: {e}"));
+                    break;
                 }
             }
-        });
-        match run_foreground(term, Command::new("screen").args(["-x", &sess.id]))? {
-            Ok(st) if st.success() => self.info(format!("Returned from {}", sess.id)),
-            Ok(st) => self.error(format!("screen -x {} exited with {}", sess.id, st)),
-            Err(e) => self.error(format!("cannot run screen: {e}")),
+            match self.neighbour_requested(&sess) {
+                Some(next) => sess = next,
+                None => break,
+            }
         }
-        self.refresh_all();
+        self.refresh_list();
+        if let Some(i) = self.sessions.iter().position(|s| s.pid == sess.pid) {
+            self.table.select(Some(i));
+        }
+        self.update_preview();
         Ok(())
     }
 
+    /// After leaving `cur`: did the user press F3/F4 (previous/next session)?
+    /// Returns the session to hop to.
+    fn neighbour_requested(&mut self, cur: &Session) -> Option<Session> {
+        let nav = screen_query(&cur.id, "$MCS_NAV")?;
+        let step: isize = match nav.as_str() {
+            "next" => 1,
+            "prev" => -1,
+            _ => return None,
+        };
+        let _ = screen_x(&cur.id, &["setenv", "MCS_NAV", "none"]);
+        self.refresh_list();
+        let ring: Vec<&Session> = self
+            .sessions
+            .iter()
+            .filter(|s| !self.is_own(s) && !s.status.contains("Dead"))
+            .collect();
+        let i = ring.iter().position(|s| s.pid == cur.pid)?;
+        let n = ring.len() as isize;
+        Some(ring[(i as isize + step).rem_euclid(n) as usize].clone())
+    }
+
     fn create(&mut self, name: &str, term: &mut Term) -> io::Result<()> {
+        let mut names: Vec<(String, bool)> = self
+            .sessions
+            .iter()
+            .map(|s| (s.name.clone(), false))
+            .collect();
+        names.push((name.to_string(), true));
+        names.sort_by_key(|(n, _)| n.to_lowercase());
+        spawn_setup(name.to_string(), bar_string(&names));
         // Without STY removed, `screen -S` inside a session would only open a
         // new window in that session instead of a new session.
-        match run_foreground(
+        let ok = match run_foreground(
             term,
             Command::new("screen").args(["-S", name]).env_remove("STY"),
         )? {
-            Ok(st) if st.success() => self.info(format!("Returned from new session '{name}'")),
-            Ok(st) => self.error(format!("screen -S {name} exited with {st}")),
-            Err(e) => self.error(format!("cannot run screen: {e}")),
-        }
+            Ok(st) if st.success() => {
+                self.info(format!("Returned from new session '{name}'"));
+                true
+            }
+            Ok(st) => {
+                self.error(format!("screen -S {name} exited with {st}"));
+                false
+            }
+            Err(e) => {
+                self.error(format!("cannot run screen: {e}"));
+                false
+            }
+        };
         self.refresh_list();
-        if let Some(i) = self.sessions.iter().rposition(|s| s.name == name) {
+        let created = self.sessions.iter().rposition(|s| s.name == name);
+        if let Some(i) = created {
             self.table.select(Some(i));
+            let sess = self.sessions[i].clone();
+            if ok {
+                if let Some(next) = self.neighbour_requested(&sess) {
+                    return self.attach_chain(term, next);
+                }
+            }
         }
         self.update_preview();
         Ok(())
@@ -798,7 +928,7 @@ impl App {
         f.render_widget(
             Paragraph::new(vec![
                 Line::styled(" Enter/F3 open  F7 new  F4 rename  F8 kill  r refresh", hint),
-                Line::styled(" In session: F2 tab  F3/F4 prev/next  F12 detach", hint),
+                Line::styled(" In session: F3/F4 prev/next session  F12 menu  F2 tab", hint),
             ])
             .style(panel_style()),
             hints,
@@ -832,7 +962,7 @@ impl App {
                 (
                     format!(
                         " {n} session{} ({attached} attached) | Selected: {sel} | \
-                         Up/Down select  Enter open  F12 detaches back here",
+                         Enter open  In session: F3/F4 prev/next session, F12 back here",
                         if n == 1 { "" } else { "s" }
                     ),
                     Style::new().fg(Color::Black).bg(Color::Gray),

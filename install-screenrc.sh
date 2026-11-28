@@ -26,14 +26,19 @@ fi
 cat >> "$tmp" <<'EOF'
 # >>> mcscreen >>>
 # Managed by mcscreen/install-screenrc.sh - edits inside this block are overwritten.
-# Top bar: mcscreen | session name | tabs (active one highlighted) | shortcut hints.
+# Top bar: session name | tabs (active one in brackets) | shortcut hints.
+# (mcscreen replaces it with a bar that also lists all sessions when it opens one.)
 hardstatus alwaysfirstline
-hardstatus string '%{= ck} mcscreen %{= kc} %S %{= kw}%-w%{= ck} %n %t %{= kw}%+w %=%{= kc}F2 New  F3 Prev  F4 Next  %{= ck} F12 Back '
-# Function keys (termcap names: k2=F2, k3=F3, k4=F4, F2=F12).
+hardstatus string '%{= kc} mcscreen %{= ck} %S %{= kc} | %{= kw}%-w%{= kW}[%n %t]%{= kw}%+w %=%{= kc}F3/F4 Session  F2 +Tab  F5/F6 Tab %{= ck} F12 Menu '
+# Function keys (termcap names: k2..k6 = F2..F6, F2 = F12).
+# F3/F4 leave a note for mcscreen and detach; mcscreen then opens the
+# previous/next session straight away. F12 goes back to the mcscreen menu.
 bindkey -k k2 screen
-bindkey -k k3 prev
-bindkey -k k4 next
-bindkey -k F2 detach
+bindkey -k k3 eval 'setenv MCS_NAV prev' detach
+bindkey -k k4 eval 'setenv MCS_NAV next' detach
+bindkey -k k5 prev
+bindkey -k k6 next
+bindkey -k F2 eval 'setenv MCS_NAV none' detach
 # <<< mcscreen <<<
 EOF
 
