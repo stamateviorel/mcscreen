@@ -389,6 +389,8 @@ struct App {
     /// (text, is_error)
     message: Option<(String, bool)>,
     last_refresh: Instant,
+    /// Path this program was started from, to restart after an update.
+    exe: Option<PathBuf>,
     /// Layout of the last frame, for mapping mouse/touch positions.
     screen: Rect,
     rows_area: Rect,
@@ -422,6 +424,7 @@ impl App {
             mode: Mode::Normal,
             message: None,
             last_refresh: Instant::now(),
+            exe: env::current_exe().ok(),
             screen: Rect::default(),
             rows_area: Rect::default(),
             fkeys_area: Rect::default(),
@@ -476,6 +479,7 @@ impl App {
     /// notice on its display for each hardcopy, so those are only previewed on
     /// selection or manual refresh, never on the timer.
     fn tick(&mut self) {
+        restart_if_updated(&self.exe);
         self.refresh_list();
         let detached = self
             .selected()
@@ -1214,6 +1218,29 @@ fn run(term: &mut Term, app: &mut App) -> io::Result<()> {
         } else if matches!(app.mode, Mode::Normal) && app.last_refresh.elapsed() >= AUTO_REFRESH {
             app.tick();
         }
+    }
+}
+
+/// If this program's file was replaced by a newer version (`mcscreen
+/// --update` run anywhere), restart into the new one. Otherwise an mcscreen
+/// left open on another device would keep running the old code.
+fn restart_if_updated(exe: &Option<PathBuf>) {
+    use std::os::unix::process::CommandExt;
+    let Some(path) = exe else { return };
+    let replaced = fs::read_link("/proc/self/exe")
+        .map(|p| p.to_string_lossy().ends_with(" (deleted)"))
+        .unwrap_or(false);
+    if replaced && path.is_file() {
+        restore_terminal();
+        // Only returns if the restart failed; then carry on with the old code.
+        let _ = Command::new(path).exec();
+        let _ = enable_raw_mode();
+        let _ = execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            cursor::Hide
+        );
     }
 }
 
