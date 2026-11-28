@@ -70,10 +70,19 @@ build_from_source() {
     cp "$src/target/release/mcscreen" "$WORK/mcscreen"
 }
 
+# Ready-made static binaries exist for PCs/servers and Raspberry Pi.
+case "$(uname -m)" in
+    x86_64|amd64)   ASSET="mcscreen-x86_64-linux" ;;
+    aarch64|arm64)  ASSET="mcscreen-aarch64-linux" ;;   # Raspberry Pi 3/4/5, 64-bit OS
+    armv7l|armv8l)  ASSET="mcscreen-armv7-linux" ;;     # Raspberry Pi 2/3/4, 32-bit OS
+    armv6l)         ASSET="mcscreen-armv6-linux" ;;     # Raspberry Pi Zero / 1
+    *)              ASSET="" ;;
+esac
+
 got_binary=0
-if [ "${MCSCREEN_FROM_SOURCE:-0}" != "1" ] && [ "$(uname -m)" = "x86_64" ]; then
-    say "Downloading the ready-made mcscreen binary"
-    if fetch "https://github.com/$REPO/releases/latest/download/mcscreen-x86_64-linux" "$WORK/mcscreen" \
+if [ "${MCSCREEN_FROM_SOURCE:-0}" != "1" ] && [ -n "$ASSET" ]; then
+    say "Downloading the ready-made mcscreen binary ($ASSET)"
+    if fetch "https://github.com/$REPO/releases/latest/download/$ASSET" "$WORK/mcscreen" \
         && chmod +x "$WORK/mcscreen" && "$WORK/mcscreen" --version >/dev/null 2>&1; then
         got_binary=1
     else

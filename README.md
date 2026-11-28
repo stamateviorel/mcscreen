@@ -44,9 +44,10 @@ Then type `mcscreen`. That is all.
 What the installer does:
 
 1. Installs GNU `screen` if it is missing (asks for your sudo password).
-2. Puts the `mcscreen` program in `~/.local/bin`. On normal 64-bit PCs and
-   servers (x86_64) it downloads a ready-made binary, so you do **not** need
-   Rust. On other machines it builds from source (needs Rust and `git`).
+2. Puts the `mcscreen` program in `~/.local/bin`. On normal PCs and servers
+   (x86_64) and on Raspberry Pi (64-bit and 32-bit, including Pi Zero) it
+   downloads a ready-made binary, so you do **not** need Rust. On other
+   machines it builds from source (needs Rust and `git`).
 3. Adds the top bar and the F2-F6/F12 keys to `~/.screenrc`. Only a marked
    block is written; the rest of the file is left alone.
 4. Adds `~/.local/bin` to your `PATH` if needed.
