@@ -50,10 +50,13 @@ const SESSION_KEYS: [&str; 6] = [
     "bindkey -k F2 eval 'setenv MCS_NAV none' detach",
 ];
 
-/// Top bar for a session: all sessions (current one highlighted), then the
-/// tabs of this session, then key hints.
+/// Top bar for a session: key hints, all sessions (current one highlighted),
+/// the tabs of this session, and the mcscreen label last.
 fn bar_string(names: &[(String, bool)]) -> String {
-    let mut bar = String::from("%{= kc} mcscreen %{= kw}");
+    // Key hints come first so they are never cut off on narrow terminals.
+    let mut bar = String::from(
+        "%{= ck} F12 Menu %{= kc} F3/F4 Session  F2 +Tab  F5/F6 Tab %{= kw}| ",
+    );
     for (name, current) in names {
         let safe: String = name
             .chars()
@@ -71,10 +74,7 @@ fn bar_string(names: &[(String, bool)]) -> String {
             bar.push_str(&format!(" {safe} "));
         }
     }
-    bar.push_str(
-        "%{= kc} | %{= kw}%-w%{= kW}[%n %t]%{= kw}%+w \
-         %=%{= kc}F3/F4 Session  F2 +Tab  F5/F6 Tab %{= ck} F12 Menu ",
-    );
+    bar.push_str("%{= kc}| Tabs:%{= kw} %-w%{= kW}[%n %t]%{= kw}%+w %=%{= kc}mcscreen ");
     bar
 }
 
@@ -138,6 +138,9 @@ INSIDE A SESSION (configured in ~/.screenrc):
     F3 / F4   previous / next session (jumps straight to it)
     F12       back to the mcscreen menu
     F2        new tab        F5 / F6   previous / next tab
+
+    A tab is an extra terminal inside the same session (for example one tab
+    for logs and one for a shell). The top bar lists the tabs after the word Tabs.
 ";
 
 // ───────────────────────────── screen plumbing ─────────────────────────────
@@ -871,7 +874,7 @@ impl App {
         let [meta, preview, hints] = Layout::vertical([
             Constraint::Length(5),
             Constraint::Min(2),
-            Constraint::Length(2),
+            Constraint::Length(3),
         ])
         .areas(inner);
 
@@ -928,7 +931,8 @@ impl App {
         f.render_widget(
             Paragraph::new(vec![
                 Line::styled(" Enter/F3 open  F7 new  F4 rename  F8 kill  r refresh", hint),
-                Line::styled(" In session: F3/F4 prev/next session  F12 menu  F2 tab", hint),
+                Line::styled(" In session: F3/F4 session  F12 this menu", hint),
+                Line::styled(" Tab: extra terminal in a session (F2 adds)", hint),
             ])
             .style(panel_style()),
             hints,

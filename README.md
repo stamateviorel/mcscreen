@@ -7,8 +7,8 @@ written in Rust with `ratatui` and `crossterm`.
 - Right panel: details of the selected session and a live preview of its
   current window (taken with `screen -X hardcopy`, nothing is typed into the
   session).
-- Opening a session gives it a top bar listing all sessions (current one
-  highlighted) and the tabs of the current session.
+- Opening a session gives it a top bar: key hints first, then all sessions
+  (current one highlighted), then the tabs of the current session.
 - F3/F4 inside a session jump straight to the previous/next session; F12
   goes back to the mcscreen menu.
 
@@ -68,7 +68,8 @@ sessions are not affected.
    The bar at the top shows all sessions; the one you are in is highlighted.
 4. Press **F12** to go back to the mcscreen menu. The session keeps running.
    There, pick a session with the arrow keys and press **Enter** to open it.
-5. Want several terminals inside one session? **F2** opens another tab,
+5. A *tab* is an extra terminal inside the same session (for example one
+   for logs, one for a shell). Want several terminals inside one session? **F2** opens another tab,
    **F5**/**F6** switch tabs.
 6. **F10** or `q` leaves mcscreen. Your sessions keep running in the
    background, even if you log out; start `mcscreen` again to return to them.
