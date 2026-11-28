@@ -6,6 +6,10 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
     process::{Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -50,55 +54,123 @@ const SESSION_KEYS: [&str; 6] = [
     "bindkey -k F2 eval 'setenv MCS_NAV none' detach",
 ];
 
-/// Top bar for a session: key hints, all sessions (current one highlighted),
-/// the tabs of this session, and the mcscreen label last.
-fn bar_string(names: &[(String, bool)]) -> String {
-    // Key hints come first so they are never cut off on narrow terminals.
-    let mut bar = String::from(
-        "%{= ck} F12 Menu %{= kc} F3/F4 Session  F2 +Tab  F5/F6 Tab %{= kw}| ",
-    );
-    for (name, current) in names {
-        let safe: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || "-_.+@:".contains(c) {
-                    c
-                } else {
-                    '?'
-                }
-            })
-            .collect();
-        if *current {
-            bar.push_str(&format!("%{{= ck}} {safe} %{{= kw}}"));
+/// Bottom bar inside a session: the menu / shortcuts (like mc's key bar).
+const MENU_BAR: &str = "%{= ck} F12 Menu %{= kc} F3/F4 Prev/Next session   F2 New tab   \
+                        F5/F6 Prev/Next tab %=mcscreen ";
+
+/// Make text safe to embed in a screen status string.
+fn bar_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || " -_.+@:/~".contains(c) {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+/// Tabs (windows) of a session, as the names of the programs started in
+/// them. Read from the process table rather than asked from screen, because
+/// `screen -Q windows` flashes a message on every terminal attached to it.
+fn session_tabs(pid: &str) -> Vec<String> {
+    Command::new("ps")
+        .args(["-o", "comm=", "--ppid", pid])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| bar_safe(l.trim()))
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Top bar inside a session: every session, the current one highlighted, tabs
+/// in parentheses for sessions that have more than one. When the list is too
+/// long screen scrolls it (cutting with "...") so the current session stays
+/// visible.
+fn sessions_bar(list: &[Session], current_id: &str) -> String {
+    let mut bar = String::from("%{= kc} Sessions:%{= kw}");
+    for s in list.iter().filter(|s| !s.status.contains("Dead")) {
+        let tabs = session_tabs(&s.pid);
+        let name = bar_safe(&s.name);
+        if s.id == current_id {
+            bar.push_str(&format!(" %40L>%{{= ck}} {name} %{{= kw}}"));
+            if tabs.len() > 1 {
+                // Live tab list of the current session, active tab in brackets.
+                bar.push_str("(%-w%{= kW}[%n %t]%{= kw}%+w)");
+            }
         } else {
-            bar.push_str(&format!(" {safe} "));
+            bar.push_str(&format!("  {name}"));
+            if tabs.len() > 1 {
+                bar.push_str(&format!(" ({})", tabs.join(", ")));
+            }
         }
     }
-    bar.push_str("%{= kc}| Tabs:%{= kw} %-w%{= kW}[%n %t]%{= kw}%+w %=%{= kc}mcscreen ");
+    bar.push_str(" %<");
     bar
 }
 
-/// Once the session `target` (id or name) has a display, give it the top bar
-/// and keys. (Sending `hardstatus alwaysfirstline` to a session with no
-/// display makes screen drop the window's visible text, so wait for
-/// "Attached".)
-fn spawn_setup(target: String, bar: String) {
+/// Keeps the bars of the session being viewed up to date; stops when dropped.
+struct BarUpdater(Arc<AtomicBool>);
+
+impl Drop for BarUpdater {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Once the session `target` (id or name) has a display, give it the keys and
+/// the two bars, then refresh the session list in the top bar every few
+/// seconds. (Bars are only sent once the session is "Attached": sending
+/// `hardstatus alwaysfirstline` to a session with no display makes screen
+/// drop the window's visible text.)
+fn spawn_bars(target: String) -> BarUpdater {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
     thread::spawn(move || {
-        for _ in 0..30 {
+        let mut id: Option<String> = None;
+        let mut last = String::new();
+        let mut tick = 0u32;
+        while !flag.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(100));
+            tick += 1;
+            // Poll quickly until attached, then refresh every 3 seconds.
+            if id.is_some() && tick % 30 != 0 {
+                continue;
+            }
             let Ok(list) = list_sessions() else { continue };
-            let found = list
-                .iter()
-                .find(|s| (s.id == target || s.name == target) && s.status.contains("Attached"));
-            if let Some(s) = found {
-                let status = format!("hardstatus string '{bar}'");
-                let mut setup = vec!["eval", "hardstatus alwaysfirstline", status.as_str()];
+            if id.is_none() {
+                let Some(s) = list.iter().find(|s| {
+                    (s.id == target || s.name == target) && s.status.contains("Attached")
+                }) else {
+                    continue;
+                };
+                let mut setup = vec!["eval", "hardstatus alwaysfirstline", "caption always"];
                 setup.extend(SESSION_KEYS);
                 let _ = screen_x(&s.id, &setup);
-                return;
+                let _ = screen_x(&s.id, &["caption", "string", MENU_BAR]);
+                id = Some(s.id.clone());
+            }
+            let Some(cur) = id.as_deref() else { continue };
+            if !list.iter().any(|s| s.id == cur) {
+                // Renamed or gone; the bar keeps its last state.
+                continue;
+            }
+            let bar = sessions_bar(&list, cur);
+            if bar != last && !flag.load(Ordering::Relaxed) {
+                let _ = screen_x(cur, &["hardstatus", "string", &bar]);
+                last = bar;
             }
         }
     });
+    BarUpdater(stop)
 }
 
 /// Ask a session to echo a string (`screen -S <id> -Q echo <what>`).
@@ -140,7 +212,8 @@ INSIDE A SESSION (configured in ~/.screenrc):
     F2        new tab        F5 / F6   previous / next tab
 
     A tab is an extra terminal inside the same session (for example one tab
-    for logs and one for a shell). The top bar lists the tabs after the word Tabs.
+    for logs and one for a shell). The top bar lists all sessions, with the tabs
+    of a session in parentheses; the bottom bar shows these keys.
 ";
 
 // ───────────────────────────── screen plumbing ─────────────────────────────
@@ -509,15 +582,6 @@ impl App {
         self.own_sty.as_deref() == Some(sess.id.as_str())
     }
 
-    fn bar_for(&self, current_pid: &str) -> String {
-        let names: Vec<(String, bool)> = self
-            .sessions
-            .iter()
-            .map(|s| (s.name.clone(), s.pid == current_pid))
-            .collect();
-        bar_string(&names)
-    }
-
     /// Attach to `sess`; while the user leaves with F3/F4, hop straight to
     /// the previous/next session without showing the manager in between.
     fn attach_chain(&mut self, term: &mut Term, mut sess: Session) -> io::Result<()> {
@@ -527,9 +591,11 @@ impl App {
                 break;
             }
             let _ = screen_x(&sess.id, &["setenv", "MCS_NAV", "none"]);
-            spawn_setup(sess.id.clone(), self.bar_for(&sess.pid));
+            let bars = spawn_bars(sess.id.clone());
             // -x attaches whether or not the session is already attached elsewhere.
-            match run_foreground(term, Command::new("screen").args(["-x", &sess.id]))? {
+            let result = run_foreground(term, Command::new("screen").args(["-x", &sess.id]));
+            drop(bars);
+            match result? {
                 Ok(st) if st.success() => self.info(format!("Returned from {}", sess.id)),
                 Ok(st) => {
                     self.error(format!("screen -x {} exited with {}", sess.id, st));
@@ -575,20 +641,15 @@ impl App {
     }
 
     fn create(&mut self, name: &str, term: &mut Term) -> io::Result<()> {
-        let mut names: Vec<(String, bool)> = self
-            .sessions
-            .iter()
-            .map(|s| (s.name.clone(), false))
-            .collect();
-        names.push((name.to_string(), true));
-        names.sort_by_key(|(n, _)| n.to_lowercase());
-        spawn_setup(name.to_string(), bar_string(&names));
+        let bars = spawn_bars(name.to_string());
         // Without STY removed, `screen -S` inside a session would only open a
         // new window in that session instead of a new session.
-        let ok = match run_foreground(
+        let result = run_foreground(
             term,
             Command::new("screen").args(["-S", name]).env_remove("STY"),
-        )? {
+        );
+        drop(bars);
+        let ok = match result? {
             Ok(st) if st.success() => {
                 self.info(format!("Returned from new session '{name}'"));
                 true

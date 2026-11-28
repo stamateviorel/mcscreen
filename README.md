@@ -7,8 +7,10 @@ written in Rust with `ratatui` and `crossterm`.
 - Right panel: details of the selected session and a live preview of its
   current window (taken with `screen -X hardcopy`, nothing is typed into the
   session).
-- Opening a session gives it a top bar: key hints first, then all sessions
-  (current one highlighted), then the tabs of the current session.
+- Opening a session gives it two bars. The **top bar** lists all sessions,
+  the current one highlighted, with the tabs of a session in parentheses; it
+  refreshes every few seconds and scrolls (cut with `...`) when the list is
+  longer than the terminal. The **bottom bar** shows the menu keys.
 - F3/F4 inside a session jump straight to the previous/next session; F12
   goes back to the mcscreen menu.
 
@@ -66,6 +68,7 @@ sessions are not affected.
    the new session and can work as in any terminal.
 3. Press **F4** to jump to the next session and **F3** to the previous one.
    The bar at the top shows all sessions; the one you are in is highlighted.
+   The bar at the bottom reminds you of the keys.
 4. Press **F12** to go back to the mcscreen menu. The session keeps running.
    There, pick a session with the arrow keys and press **Enter** to open it.
 5. A *tab* is an extra terminal inside the same session (for example one
@@ -106,5 +109,10 @@ and delete the lines between `# >>> mcscreen >>>` and `# <<< mcscreen <<<` in
   manual refresh, because each hardcopy shows a notice on attached displays.
 - F2-F6 and F12 are taken by screen inside sessions, so programs running there
   no longer receive those keys.
-- When mcscreen first adds the top bar to an already running session, the
-  window loses one row and its top line moves into scrollback.
+- When mcscreen first adds the bars to an already running session, the
+  window loses two rows and its top lines move into scrollback.
+- The key bar is at the bottom because GNU screen 4.x can only draw one bar
+  at the top of the terminal.
+- For the session you are in, the tabs are shown with their number and title
+  (active one in brackets). For other sessions the bar shows the programs
+  started in their tabs.

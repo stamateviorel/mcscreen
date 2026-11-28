@@ -26,10 +26,12 @@ fi
 cat >> "$tmp" <<'EOF'
 # >>> mcscreen >>>
 # Managed by mcscreen/install-screenrc.sh - edits inside this block are overwritten.
-# Top bar: shortcut hints | session name | tabs (active one in brackets) | mcscreen.
-# (mcscreen replaces it with a bar that also lists all sessions when it opens one.)
+# Top bar: session name with its tabs in parentheses (active tab in brackets).
+# (When mcscreen opens a session it replaces this with a live list of all sessions.)
 hardstatus alwaysfirstline
-hardstatus string '%{= ck} F12 Menu %{= kc} F3/F4 Session  F2 +Tab  F5/F6 Tab %{= kw}| %{= ck} %S %{= kc} | Tabs:%{= kw} %-w%{= kW}[%n %t]%{= kw}%+w %=%{= kc}mcscreen '
+hardstatus string '%{= kc} Session:%{= ck} %S %{= kw}(%-w%{= kW}[%n %t]%{= kw}%+w)'
+# Bottom bar: the menu / shortcuts.
+caption always '%{= ck} F12 Menu %{= kc} F3/F4 Prev/Next session   F2 New tab   F5/F6 Prev/Next tab %=mcscreen '
 # Function keys (termcap names: k2..k6 = F2..F6, F2 = F12).
 # F3/F4 leave a note for mcscreen and detach; mcscreen then opens the
 # previous/next session straight away. F12 goes back to the mcscreen menu.
