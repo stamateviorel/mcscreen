@@ -164,6 +164,8 @@ In the page:
 - **Copy and paste by touch:** hold a finger on a word to select it, keep
   dragging to select more; lifting the finger copies it and shows a small bar
   with Copy, Paste and Select all. Holding on empty space offers Paste.
+  A handle hangs below each end of the selection: drag it to move that end
+  one character at a time (past the top or bottom edge the output scrolls).
 - **Copy and paste with mouse and keyboard:** selecting with the mouse copies
   (as in PuTTY); `Ctrl+C` copies when something is selected and interrupts
   otherwise; `Ctrl+V` pastes (`Ctrl+Shift+C` / `Ctrl+Shift+V` work too). To

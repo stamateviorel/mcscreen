@@ -259,3 +259,25 @@ dialog::backdrop { background: rgba(0, 0, 0, .6); }
   pointer-events: none;
 }
 .term .xterm { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+
+/* Drag handles at both ends of a touch selection. The box is finger-sized,
+   the drop inside it points at the exact character edge. */
+.selhandle {
+  position: absolute;
+  z-index: 6;
+  width: 44px;
+  height: 44px;
+  margin-left: -22px;
+  touch-action: none;
+}
+.selhandle::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  width: 20px;
+  height: 20px;
+  background: var(--accent);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .7);
+}
+#h-start::before { right: 50%; border-radius: 50% 0 50% 50%; }
+#h-end::before { left: 50%; border-radius: 0 50% 50% 50%; }

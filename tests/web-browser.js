@@ -257,6 +257,29 @@ const current = (page) => page.evaluate(() => state.current);
   await sleep(300);
   check('lifting the finger copies it', (await clip()) === 'COPYME-123', await clip());
   check('and shows Copy / Paste next to it', await page.locator('#selbar').isVisible() && await page.locator('#selbar [data-sel=copy]').isVisible());
+  // Handles at both ends move each end one character at a time.
+  const handle = (id) => page.evaluate((id) => {
+    const n = document.querySelector(id), r = n.getBoundingClientRect();
+    const t = state.open.get(state.current).term;
+    const cw = document.querySelector('.term:not([hidden]) .xterm-screen').getBoundingClientRect().width / t.cols;
+    return { shown: !n.hidden, x: r.left + r.width / 2, y: r.top + r.height / 2, cw };
+  }, id);
+  const dragHandle = async (id, cells) => {
+    const h = await handle(id);
+    await hold('touchStart', [{ x: h.x, y: h.y, id: 1 }]);
+    for (let i = 1; i <= 4; i++) { await hold('touchMove', [{ x: h.x + (cells * h.cw * i) / 4, y: h.y, id: 1 }]); await sleep(20); }
+    await hold('touchEnd', []);
+    await sleep(300);
+  };
+  check('a handle appears at each end of the selection', (await handle('#h-start')).shown && (await handle('#h-end')).shown);
+  await dragHandle('#h-end', -4);
+  check('dragging the end handle moves the end by characters', (await selection()) === 'COPYME', await selection());
+  await dragHandle('#h-start', 4);
+  check('dragging the start handle moves the start by characters', (await selection()) === 'ME', await selection());
+  check('the exact piece is copied', (await clip()) === 'ME', await clip());
+  await dragHandle('#h-end', 8);
+  check('a handle can also make the selection longer', (await selection()) === 'ME-123 and', await selection());
+  check('the bar is back after moving a handle', await page.locator('#selbar [data-sel=copy]').isVisible());
   await page.screenshot({ path: `${SHOTS}/9-selection.png` });
   const end = await where('more words', 5);
   await hold('touchStart', [{ x: at.x, y: at.y, id: 1 }]);
@@ -274,6 +297,7 @@ const current = (page) => page.evaluate(() => state.current);
   await page.keyboard.press('Enter');
   check('Paste in the bar pastes', await waitText(page, 'bar-paste-12'));
   check('the bar goes away and the selection is cleared', !(await page.locator('#selbar').isVisible()) && (await selection()) === '');
+  check('and so do the handles', !(await handle('#h-start')).shown && !(await handle('#h-end')).shown);
   // Holding on empty space offers Paste (nothing to copy).
   await hold('touchStart', [{ x: 300, y: 560, id: 1 }]);
   await sleep(750);

@@ -166,6 +166,79 @@ async function pasteInto(view) {
 
 function hideSelBar() {
   $('#selbar').hidden = true;
+  hideHandles();
+}
+
+// Handles at both ends of a selection made by touch: drag one to move that
+// end a character at a time. They hang below the line, so the finger does
+// not cover the text it is choosing.
+function hideHandles() {
+  $('#h-start').hidden = true;
+  $('#h-end').hidden = true;
+}
+
+function placeHandles(view) {
+  const sel = view && view.sel;
+  if (!sel || !view.term.hasSelection()) { hideHandles(); return; }
+  const box = $('#terms').getBoundingClientRect();
+  const put = (node, cell, atEnd) => {
+    const r = view.cellBox(cell);
+    node.hidden = !r; // scrolled out of view
+    if (!r) return;
+    node.style.left = `${(atEnd ? r.right : r.left) - box.left}px`;
+    node.style.top = `${r.bottom - box.top}px`;
+  };
+  put($('#h-start'), sel.s, false);
+  put($('#h-end'), sel.e, true);
+}
+
+for (const [id, end] of [['#h-start', 's'], ['#h-end', 'e']]) {
+  const node = $(id);
+  let grab = null;
+  const aim = () => {
+    grab.view.selectBetween(grab.fixed, grab.view.cellAt(grab.x, grab.y));
+    placeHandles(grab.view);
+  };
+  const stop = () => { if (grab) clearInterval(grab.timer); grab = null; };
+  node.addEventListener('touchstart', (ev) => {
+    const view = state.open.get(state.current);
+    if (!view || !view.sel || ev.touches.length !== 1) return;
+    ev.preventDefault(); // keep the keyboard as it is
+    const t = ev.touches[0];
+    const r = view.cellBox(view.sel[end]);
+    if (!r) return;
+    // The end follows the finger at the distance it was grabbed at.
+    grab = { view, fixed: view.sel[end === 's' ? 'e' : 's'], timer: 0, dir: 0,
+      dx: t.clientX - (r.left + r.right) / 2, dy: t.clientY - (r.top + r.bottom) / 2,
+      x: t.clientX, y: t.clientY };
+    $('#selbar').hidden = true;
+  }, { passive: false });
+  node.addEventListener('touchmove', (ev) => {
+    if (!grab) return;
+    ev.preventDefault();
+    const t = ev.touches[0];
+    grab.x = t.clientX - grab.dx;
+    grab.y = t.clientY - grab.dy;
+    aim();
+    // Past the top or bottom edge the output scrolls along.
+    const box = $('#terms').getBoundingClientRect();
+    const dir = grab.y < box.top ? -1 : grab.y > box.bottom ? 1 : 0;
+    if (dir !== grab.dir) {
+      clearInterval(grab.timer);
+      grab.dir = dir;
+      if (dir) grab.timer = setInterval(() => { grab.view.term.scrollLines(dir); aim(); }, 70);
+    }
+  }, { passive: false });
+  node.addEventListener('touchend', (ev) => {
+    if (!grab) return;
+    ev.preventDefault();
+    const { view } = grab;
+    const t = ev.changedTouches[0];
+    stop();
+    copySelection(view);
+    showSelBar(view, t.clientX, t.clientY);
+  }, { passive: false });
+  node.addEventListener('touchcancel', stop);
 }
 
 // Show the Copy / Paste bar next to the finger (x, y in page coordinates).
@@ -178,6 +251,14 @@ function showSelBar(view, x, y) {
   const left = Math.max(4, Math.min(box.width - w - 4, x - box.left - w / 2));
   let top = y - box.top - h - 28;          // above the finger...
   if (top < 4) top = Math.min(box.height - h - 4, y - box.top + 28); // ...or below
+  const sel = view.term.hasSelection() && view.sel;
+  if (sel) {
+    // Clear of the selected text and of the handles hanging below it.
+    const first = view.cellBox(sel.s), last = view.cellBox(sel.e);
+    top = first ? first.top - box.top - h - 8 : -1;
+    if (top < 4) top = last ? last.bottom - box.top + 48 : 4;
+    top = Math.max(4, Math.min(box.height - h - 4, top));
+  }
   bar.style.left = `${left}px`;
   bar.style.top = `${top}px`;
 }
@@ -189,6 +270,8 @@ $('#selbar').addEventListener('click', async (ev) => {
   if (!btn || !view) return;
   const act = btn.dataset.sel;
   if (act === 'all') {
+    view.sel = null;
+    hideHandles();
     view.term.selectAll();
     btn.parentElement.querySelector('[data-sel=copy]').hidden = false;
     return;
@@ -265,7 +348,7 @@ function createView(id) {
   term.open(el);
   const view = { id, el, term, fit, ws: null, tries: 0, closing: false, blocked: null, retry: null,
     carry: new Uint8Array(0) };
-  term.onScroll(() => { if (id === state.current) showBottomButton(); });
+  term.onScroll(() => { if (id === state.current) { showBottomButton(); placeHandles(view); } });
   term.onWriteParsed(() => { if (id === state.current) showBottomButton(); });
   term.onData((text) => typed(view, text));
   term.onBinary((text) => {
@@ -292,6 +375,7 @@ function createView(id) {
   let selTimer = 0;
   term.onSelectionChange(() => {
     clearTimeout(selTimer);
+    if (!term.hasSelection() && id === state.current) hideHandles();
     if (view.pointer !== 'mouse' || !term.hasSelection()) return;
     selTimer = setTimeout(() => { if (term.hasSelection()) copySelection(view); }, 300);
   });
@@ -349,8 +433,19 @@ function touchScroll(view) {
   const selectBetween = (a, b) => {
     const before = (p, q) => p.row < q.row || (p.row === q.row && p.col <= q.col);
     const [s, e] = before(a, b) ? [a, b] : [b, a];
+    view.sel = { s, e };
     term.select(s.col, s.row, (e.row - s.row) * term.cols + (e.col - s.col) + 1);
   };
+  // Where a cell is on the page, or null when it is scrolled out of view.
+  const cellBox = (cell) => {
+    const box = el.querySelector('.xterm-screen').getBoundingClientRect();
+    const w = box.width / term.cols, h = box.height / term.rows;
+    const row = cell.row - term.buffer.active.viewportY;
+    if (row < 0 || row >= term.rows) return null;
+    const left = box.left + cell.col * w, top = box.top + row * h;
+    return { left, right: left + w, top, bottom: top + h };
+  };
+  Object.assign(view, { cellAt, cellBox, selectBetween });
   const opts = { capture: true, passive: false };
   let pinch = null, press = 0, pressed = false;
   const spread = (ev) => Math.hypot(
@@ -427,7 +522,7 @@ function touchScroll(view) {
     if (pressed) {
       // Selection made: copy it right away and offer Copy / Paste.
       if (anchor && anchor.empty && term.getSelection().trim() === '') term.clearSelection();
-      else copySelection(view);
+      else { copySelection(view); placeHandles(view); }
       showSelBar(view, spot.x, spot.y);
       return;
     }
