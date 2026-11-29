@@ -665,17 +665,33 @@ function showOverlay(info) {
 // (like the key bar), without taking the focus: with the phone's keyboard up,
 // a button that waits for the click or takes the focus can lose the tap when
 // the keyboard and the page move.
-function toNewest() {
+let newestAt = 0;
+function toNewest(how) {
   const view = state.open.get(state.current);
   if (!view) return;
+  if (Date.now() - newestAt < 400) return; // the same touch, seen a second way
+  newestAt = Date.now();
+  const buf = view.term.buffer.active;
+  const before = buf.viewportY;
   view.stopRoll();
   view.term.scrollToBottom();
+  view.term.refresh(0, view.term.rows - 1);
+  // Shown for now, to find out why the button fails on some phones.
+  toast(`\u2193 ${before}\u2192${buf.viewportY}/${buf.baseY} ${how}`);
   // Once more after the page has settled, in case it was being resized.
   requestAnimationFrame(() => { view.term.scrollToBottom(); showBottomButton(); });
 }
-$('#bottom').addEventListener('pointerdown', (ev) => { ev.preventDefault(); toNewest(); });
-$('#bottom').addEventListener('touchstart', (ev) => { ev.preventDefault(); toNewest(); }, { passive: false });
-$('#bottom').addEventListener('click', (ev) => { if (ev.detail === 0) toNewest(); }); // Enter / Space
+$('#bottom').addEventListener('pointerdown', (ev) => { ev.preventDefault(); toNewest('p'); });
+$('#bottom').addEventListener('click', () => toNewest('c'));
+// Also by position, should the phone hand the touch to something else.
+document.addEventListener('touchstart', (ev) => {
+  const btn = $('#bottom');
+  if (btn.hidden || ev.touches.length !== 1) return;
+  const r = btn.getBoundingClientRect(), t = ev.touches[0];
+  if (t.clientX < r.left || t.clientX > r.right || t.clientY < r.top || t.clientY > r.bottom) return;
+  ev.preventDefault();
+  toNewest(ev.target === btn ? 't' : 'a');
+}, { capture: true, passive: false });
 
 $('#overlay-btn').addEventListener('click', () => {
   const view = state.open.get(state.current);
