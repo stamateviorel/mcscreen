@@ -237,6 +237,20 @@ for mode in "# defaults" "clickable_bars = on"; do
   keys C-a d; menu; keys F10
 done
 
+echo "──────── killed or hung up: the terminal is given back ────────"
+mflag(){ $T display-message -p -t m "#{mouse_any_flag}#{mouse_all_flag}"; }
+for mode in "# defaults" "clickable_bars = on"; do
+  echo "$mode" > "$CFG"; $BIN --setup >/dev/null
+  allquit; screen -dmS aa
+  $T kill-server 2>/dev/null; SECONDS=0; while $T has-session 2>/dev/null; do [ $SECONDS -gt 5 ] && break; done
+  $T new-session -d -x 100 -y 30 -s m "bash --norc --noprofile"; typ "$BIN"; menu
+  chk "[$mode] menu asks for clicks, not for every mouse movement" [ "$(mflag)" = 10 ]
+  pkill -TERM -x "$(basename "$BIN" | cut -c1-15)"
+  chk "[$mode] killed in the menu: mouse reports are switched off" bash -c "for i in 1 2 3 4 5 6 7 8 9 10; do [ \"\$($T display-message -p -t m '#{mouse_any_flag}')\" = 0 ] && exit 0; read -t 0.3 < /dev/zero; done; exit 1"
+  typ "echo back-$((20+3))"
+  chk "[$mode] and the shell is usable again" w "^back-23"
+done
+
 $T kill-server 2>/dev/null; allquit
 echo; echo "RESULT: $pass passed, $fail failed"
 [ -z "${MCS_TEST_DIR:-}" ] && rm -rf "$S"

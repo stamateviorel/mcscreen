@@ -21,7 +21,7 @@ use std::{
 use crossterm::{
     cursor,
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        self, DisableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
         KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
@@ -465,10 +465,55 @@ fn valid_name(name: &str) -> Result<(), &'static str> {
 
 // ───────────────────────────── terminal handling ─────────────────────────────
 
+/// Ask the terminal for clicks, wheel and drags only. (crossterm's own
+/// `EnableMouseCapture` also asks for every mouse movement; if the connection
+/// then drops without a goodbye, the local terminal keeps reporting, and each
+/// movement of the mouse shows up as typed rubbish like `;53;16M`.)
+struct MouseOn;
+
+impl crossterm::Command for MouseOn {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h")
+    }
+}
+
+/// Terminal settings from before the menu started, for [`on_fatal_signal`].
+static mut SAVED_TTY: Option<libc::termios> = None;
+
+/// Killed or hung up: give the terminal back before going (mouse reports off,
+/// normal screen, cursor shown, line mode), so nothing is left switched on.
+extern "C" fn on_fatal_signal(sig: libc::c_int) {
+    const BYE: &[u8] =
+        b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1049l\x1b[?25h";
+    // SAFETY: only async-signal-safe calls (write, tcsetattr, _exit); the
+    // saved settings are written once, before the handler is installed.
+    unsafe {
+        libc::write(1, BYE.as_ptr().cast(), BYE.len());
+        if let Some(tty) = &*std::ptr::addr_of!(SAVED_TTY) {
+            libc::tcsetattr(0, libc::TCSANOW, tty);
+        }
+        libc::_exit(128 + sig);
+    }
+}
+
+fn install_signal_handlers() {
+    // SAFETY: plain libc calls; runs once, before any other thread uses the tty.
+    unsafe {
+        let mut tty: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(0, &mut tty) == 0 {
+            *std::ptr::addr_of_mut!(SAVED_TTY) = Some(tty);
+        }
+        let handler = on_fatal_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGHUP, handler);
+    }
+}
+
 fn init_terminal() -> io::Result<Term> {
+    install_signal_handlers();
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture, cursor::Hide)?;
+    execute!(stdout, EnterAlternateScreen, MouseOn, cursor::Hide)?;
     Terminal::new(CrosstermBackend::new(stdout))
 }
 
@@ -496,7 +541,7 @@ fn run_foreground(term: &mut Term, cmd: &mut Command) -> io::Result<io::Result<E
     execute!(
         term.backend_mut(),
         EnterAlternateScreen,
-        EnableMouseCapture,
+        MouseOn,
         cursor::Hide
     )?;
     term.clear()?;
@@ -1565,7 +1610,7 @@ fn restart_if_updated(exe: &Option<PathBuf>) {
         let _ = execute!(
             io::stdout(),
             EnterAlternateScreen,
-            EnableMouseCapture,
+            MouseOn,
             cursor::Hide
         );
     }
