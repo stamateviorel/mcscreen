@@ -16,6 +16,8 @@ const state = {
   info: { name: 'mcscreen', color: '#2ec4c4' }, // this server's name and colour
   fullHeight: 0,         // tallest visible area seen (no on-screen keyboard)
   fullWidth: 0,
+  kbd: false,            // does the user want the on-screen keyboard?
+  kbdWas: false,         // was it showing at the last look?
 };
 
 // ───────────── server calls ─────────────
@@ -516,7 +518,10 @@ function touchScroll(view) {
   el.addEventListener('touchcancel', () => { clearTimeout(press); pinch = null; }, opts);
   el.addEventListener('touchend', (ev) => {
     clearTimeout(press);
-    if (!dragging && !pressed) return; // a plain tap: the terminal takes the focus
+    if (!dragging && !pressed) { // a plain tap: the terminal takes the focus
+      if (!state.kbd) setKeyboard(true);
+      return;
+    }
     ev.preventDefault();
     ev.stopPropagation();
     if (pressed) {
@@ -661,9 +666,11 @@ $('#bottom').addEventListener('click', () => {
   if (view) {
     view.stopRoll();
     view.term.scrollToBottom();
-    view.term.focus();
   }
 });
+// Keep the focus where it is: with the keyboard up, taking it would close the
+// keyboard and move the button away from under the finger before the tap lands.
+$('#bottom').addEventListener('pointerdown', (ev) => ev.preventDefault());
 
 $('#overlay-btn').addEventListener('click', () => {
   const view = state.open.get(state.current);
@@ -704,6 +711,7 @@ function show(id) {
   renderChips();
   layout();
   showBottomButton();
+  applyKeyboard(view);
   view.term.focus();
 }
 
@@ -728,8 +736,13 @@ function layout() {
     if (vv.width !== state.fullWidth) { // rotated: measure again
       state.fullWidth = vv.width;
       state.fullHeight = 0;
+      state.kbdWas = false;
     }
     state.fullHeight = Math.max(state.fullHeight, vv.height);
+    // Keyboard put away with the phone's back button: it stays away until asked for.
+    const open = keyboardOpen();
+    if (state.kbdWas && !open && state.kbd) setKeyboard(false);
+    state.kbdWas = open;
   }
   const view = state.open.get(state.current);
   if (view) {
@@ -819,16 +832,28 @@ function keyboardOpen() {
   return !!vv && vv.height < state.fullHeight - 120;
 }
 
-// The keyboard button: bring the on-screen keyboard up, or put it away.
-function toggleKeyboard() {
+// The on-screen keyboard shows only when asked for: with the keyboard button
+// or a tap on the terminal. Otherwise the terminal's input is marked as needing
+// no keyboard, so scrolling, the key bar and new output never bring it up.
+function applyKeyboard(view) {
+  view.term.textarea.inputMode = state.kbd ? 'text' : 'none';
+}
+
+function setKeyboard(on) {
+  state.kbd = on;
+  $('#kbd').classList.toggle('on', on);
+  $('#kbd').setAttribute('aria-pressed', String(on));
   const view = state.open.get(state.current);
   if (!view) return;
   const input = view.term.textarea;
-  const focused = document.activeElement === input;
-  if (focused && keyboardOpen()) return input.blur();
-  // Focused but hidden (dismissed with the back button): focus it afresh.
-  if (focused) input.blur();
+  applyKeyboard(view);
+  // Focus afresh, so the phone takes note of the change.
+  if (document.activeElement === input) input.blur();
   view.term.focus();
+}
+
+function toggleKeyboard() {
+  setKeyboard(!state.kbd);
 }
 
 // Keyboard users reach the same buttons with Enter / Space.

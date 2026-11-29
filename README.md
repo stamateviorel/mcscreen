@@ -171,6 +171,9 @@ In the page:
   otherwise; `Ctrl+V` pastes (`Ctrl+Shift+C` / `Ctrl+Shift+V` work too). To
   send a real `Ctrl+V` to a program, use the `Ctrl` key of the bottom row.
   If a program inside uses the mouse itself, hold `Shift` while selecting.
+- The phone's keyboard appears only when asked for: with `⌨` or a tap on the
+  terminal. Scrolling, the key bar and new output never bring it up, and once
+  put away it stays away.
 - Bottom row: `⌨` shows or hides the phone's keyboard, `Fn` swaps the row to
   F1-F12, Ins and Del. Keys repeat while held. Ctrl and Alt apply to the next
   key you type.

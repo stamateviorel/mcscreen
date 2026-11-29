@@ -119,20 +119,32 @@ const current = (page) => page.evaluate(() => state.current);
   await type(page, ':wq');
   check('Esc key works (vim saved the file)', await waitFor(() => { try { return execSync('cat webvim.txt', { encoding: 'utf8' }).trim() === 'hello'; } catch (_) { return false; } }));
 
-  // ── keyboard button ──
-  await page.evaluate(() => document.activeElement.blur());
-  check('(keyboard put away: nothing is focused)', await page.evaluate(() => !document.activeElement.classList.contains('xterm-helper-textarea')));
+  // ── on-screen keyboard only when asked for ──
+  const kbdMode = () => page.evaluate(() => state.open.get(state.current).term.textarea.inputMode);
+  const focused = () => page.evaluate(() => document.activeElement.classList.contains('xterm-helper-textarea'));
+  if ((await kbdMode()) !== 'none') await page.locator('#kbd').tap();
+  check('keyboard not asked for: the input wants no on-screen keyboard', (await kbdMode()) === 'none', await kbdMode());
+  check('but the terminal still has the focus (real keyboards work)', await focused());
   await page.locator('#kbd').tap();
-  check('keyboard button focuses the terminal (brings the keyboard up)', await page.evaluate(() => document.activeElement.classList.contains('xterm-helper-textarea')));
+  check('keyboard button brings the keyboard up', (await kbdMode()) === 'text' && await focused());
+  check('and the button shows it is on', await page.evaluate(() => document.querySelector('#kbd').classList.contains('on')));
   await page.keyboard.type('echo kbd-$((8+1))'); await page.keyboard.press('Enter');
   check('and typing works right away', await waitText(page, 'kbd-9'));
-  // with the keyboard showing (page much shorter), the button puts it away
+  await page.locator('#kbd').tap();
+  check('pressed again, it puts the keyboard away', (await kbdMode()) === 'none');
+  await page.locator('#kbd').tap();
+  // keyboard showing (page much shorter), then put away with the phone's back button
   await page.setViewportSize({ width: 412, height: 430 });
   await sleep(300);
-  await page.locator('#kbd').tap();
-  check('pressed again while the keyboard shows, it puts it away', await page.evaluate(() => !document.activeElement.classList.contains('xterm-helper-textarea')));
+  check('(keyboard showing)', (await kbdMode()) === 'text');
   await page.setViewportSize({ width: 412, height: 780 });
   await sleep(300);
+  check('keyboard put away on the phone: it stays away', (await kbdMode()) === 'none', await kbdMode());
+  await page.locator('#keys [data-seq=up]').tap();
+  await page.locator('#keys [data-mod=ctrl]').tap(); await page.keyboard.type('u');
+  check('using the key bar does not bring it back', (await kbdMode()) === 'none' && await focused());
+  await page.locator('.term:not([hidden])').tap({ position: { x: 150, y: 200 } });
+  check('a tap on the terminal brings it up', (await kbdMode()) === 'text' && await focused());
   await page.locator('#kbd').tap();
 
   // ── function keys ──
@@ -184,6 +196,8 @@ const current = (page) => page.evaluate(() => state.current);
   await page.locator('#bottom').tap();
   h = await hist();
   check('"newest" button jumps to the bottom and hides', h.top === h.base && !(await page.locator('#bottom').isVisible()));
+  check('it leaves the focus alone (the keyboard stays as it was)', await focused());
+  check('scrolling with a finger does not ask for the keyboard', (await kbdMode()) === 'none', await kbdMode());
   await swipe(250, 600);
   await page.keyboard.type('echo typed-after-scroll');
   await page.keyboard.press('Enter');
