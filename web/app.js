@@ -661,16 +661,21 @@ function showOverlay(info) {
   $('#overlay-btn').textContent = info.button || '';
 }
 
-$('#bottom').addEventListener('click', () => {
+// Jump to the newest output. Done as soon as the finger touches the button
+// (like the key bar), without taking the focus: with the phone's keyboard up,
+// a button that waits for the click or takes the focus can lose the tap when
+// the keyboard and the page move.
+function toNewest() {
   const view = state.open.get(state.current);
-  if (view) {
-    view.stopRoll();
-    view.term.scrollToBottom();
-  }
-});
-// Keep the focus where it is: with the keyboard up, taking it would close the
-// keyboard and move the button away from under the finger before the tap lands.
-$('#bottom').addEventListener('pointerdown', (ev) => ev.preventDefault());
+  if (!view) return;
+  view.stopRoll();
+  view.term.scrollToBottom();
+  // Once more after the page has settled, in case it was being resized.
+  requestAnimationFrame(() => { view.term.scrollToBottom(); showBottomButton(); });
+}
+$('#bottom').addEventListener('pointerdown', (ev) => { ev.preventDefault(); toNewest(); });
+$('#bottom').addEventListener('touchstart', (ev) => { ev.preventDefault(); toNewest(); }, { passive: false });
+$('#bottom').addEventListener('click', (ev) => { if (ev.detail === 0) toNewest(); }); // Enter / Space
 
 $('#overlay-btn').addEventListener('click', () => {
   const view = state.open.get(state.current);
