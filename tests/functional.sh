@@ -10,6 +10,7 @@
 # directory (keep it short: screen's socket paths are limited to ~100 bytes).
 S=${MCS_TEST_DIR:-$(mktemp -d /tmp/mcst.XXXXXX)}
 BIN=${BIN:-$(cd "$(dirname "$0")/.." && pwd)/target/release/mcscreen}
+HERE="$(cd "$(dirname "$0")" && pwd)"
 T="tmux -L ft"
 pass=0; fail=0
 ok()   { pass=$((pass+1)); echo "PASS  $*"; }
@@ -265,6 +266,14 @@ for mode in "# defaults" "clickable_bars = on"; do
   typ "echo back-$((20+3))"
   chk "[$mode] and the shell is usable again" w "^back-23"
 done
+
+echo "──────── mouse reports through screen (real pty) ────────"
+$T kill-server 2>/dev/null; allquit
+while read -r line; do
+  echo "$line"
+  case "$line" in PASS*) pass=$((pass+1));; FAIL*) fail=$((fail+1));; esac
+done < <(python3 -I "$HERE/mouse-pty.py" "$S/p" "$BIN" 2>&1 || true)
+export SCREENDIR="$S/s" HOME="$S/home"
 
 $T kill-server 2>/dev/null; allquit
 echo; echo "RESULT: $pass passed, $fail failed"

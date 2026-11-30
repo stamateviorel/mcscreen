@@ -265,6 +265,16 @@ permission to read the clipboard the first time you paste.
 - **F3/F4 just detach** - the jump needs the session to be opened from the
   mcscreen menu; with plain `screen -r` there is nobody to open the next one.
 - **No bars or keys in an old session** - open it once from the menu.
+- **Stray text such as `;53;16M` appears when the mouse moves** (in Claude
+  Code's fullscreen display, for example) - GNU screen rewrites the mouse
+  reports of terminals of type `xterm-256color`, and the program then reads
+  them as typed text. The block mcscreen keeps in `~/.screenrc` switches
+  that off (`termcapinfo * 'Km=\E[M'`); run `mcscreen --setup` if the line is
+  missing, then leave the session and open it again. The program inside
+  keeps running.
+- **Looking back at earlier output inside a session** - `Ctrl-a Esc`, then
+  PgUp / PgDn or the arrow keys; `Esc` ends it. New tabs keep 5000 lines.
+  In the web page, just scroll.
 - **Building from source instead** - clone the repository and run
   `MCSCREEN_FROM_SOURCE=1 ./install.sh` (needs Rust from https://rustup.rs and
   a C compiler).

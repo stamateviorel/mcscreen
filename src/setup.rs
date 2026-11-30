@@ -327,6 +327,16 @@ fn screenrc_block(c: &Config) -> String {
         ]);
     }
     lines.extend([
+        "# Mouse reports of today's terminals start with ESC[< . When screen knows that".to_string(),
+        "# as the terminal's \"mouse key\" (Km) it rewrites it to ESC[M, and programs that".to_string(),
+        "# use the mouse (Claude Code, for one) then see the rest as typed text such as".to_string(),
+        "# ;53;16M. With the classic value for Km the reports reach the program untouched".to_string(),
+        "# (taking Km away would switch the mouse off on terminals not named xterm).".to_string(),
+        "termcapinfo * 'Km=\\E[M'".to_string(),
+        "# Lines kept per tab for looking back (Ctrl-a Esc, then PgUp/PgDn; Esc ends).".to_string(),
+        "defscrollback 5000".to_string(),
+    ]);
+    lines.extend([
         "# Ctrl-a ,  /  Ctrl-a .  previous / next session, Ctrl-a m  menu.".to_string(),
         "# They leave a note for mcscreen and detach; mcscreen opens the neighbour.".to_string(),
     ]);
