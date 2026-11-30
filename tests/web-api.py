@@ -298,6 +298,94 @@ r, _ = req("POST", "/api/kill", {"id": g}, cookie=cookie)
 time.sleep(0.5)
 check("kill", r.status == 200 and ".gamma" not in screen_ls())
 
+# ── file upload ──
+import hashlib, stat
+UP = os.path.join(os.environ["HOME"], "uploads")
+
+
+def upload(name, data, cookie=cookie, origin=f"https://{HOST}", conn=None):
+    c = conn or http.client.HTTPSConnection("127.0.0.1", PORT, context=ctx, timeout=30)
+    h = {"Content-Type": "application/octet-stream"}
+    if cookie:
+        h["Cookie"] = cookie
+    if origin:
+        h["Origin"] = origin
+    from urllib.parse import quote
+    c.request("POST", "/api/upload?name=" + quote(name, safe=""), body=data, headers=h)
+    r = c.getresponse()
+    body = r.read().decode("utf-8", "replace")
+    if not conn:
+        c.close()
+    try:
+        return r, json.loads(body)
+    except ValueError:
+        return r, {"raw": body}
+
+
+def raw_upload(head_length, body, read_answer=True):
+    """An upload by hand: any Content-Length, any amount of body."""
+    s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", PORT), timeout=15), server_hostname="127.0.0.1")
+    s.sendall((f"POST /api/upload?name=raw.bin HTTP/1.1\r\nHost: {HOST}\r\nOrigin: https://{HOST}\r\n"
+               f"Cookie: {cookie}\r\nContent-Length: {head_length}\r\n\r\n").encode() + body)
+    answer = b""
+    if read_answer:
+        s.settimeout(3)
+        try:
+            while b"}" not in answer:
+                piece = s.recv(4096)
+                if not piece:
+                    break
+                answer += piece
+        except OSError:
+            pass
+    s.close()
+    return answer.decode("utf-8", "replace")
+
+
+r, me = req("GET", "/api/me", cookie=cookie)
+check("the page is told the upload limit", json.loads(me).get("upload") == 50 * 1024 * 1024, me)
+r, d = upload("a.txt", b"secret", cookie=None)
+check("upload without a login is refused", r.status == 401 and not os.path.exists(UP), str(d))
+r, d = upload("a.txt", b"secret", origin="https://evil.example")
+check("upload from another site is refused", r.status == 403 and not os.path.exists(UP), str(d))
+r, d = upload("hello world.txt", b"hello upload\n")
+path = d.get("path", "")
+check("a file is stored in the upload folder", r.status == 200 and path == os.path.join(UP, "hello_world.txt")
+      and open(path, "rb").read() == b"hello upload\n", str(d))
+check("the folder and the file are private", stat.S_IMODE(os.stat(UP).st_mode) == 0o700
+      and stat.S_IMODE(os.stat(path).st_mode) == 0o600)
+r, d = upload("hello world.txt", b"second\n")
+check("an existing file is not overwritten (the new one gets a number)",
+      d.get("name") == "hello_world-1.txt" and open(path, "rb").read() == b"hello upload\n"
+      and open(d["path"], "rb").read() == b"second\n", str(d))
+r, d = upload("../../../evil.sh", b"x")
+check("a name cannot leave the folder", d.get("path") == os.path.join(UP, "evil.sh")
+      and not os.path.exists(os.path.join(os.environ["HOME"], "..", "evil.sh")), str(d))
+r, d = upload(".bashrc", b"x")
+check("no hidden files", d.get("name") == "bashrc", str(d))
+r, d = upload("a;$(reboot) `x`.png", b"x")
+check("shell characters are taken out of the name", d.get("name") == "a___reboot___x_.png", str(d))
+r, d = upload("", b"x")
+check("a missing name becomes 'file'", d.get("name") == "file", str(d))
+r, d = upload("empty.txt", b"")
+check("an empty file is refused", r.status == 400 and "empty" in d.get("error", ""), str(d))
+big = os.urandom(5 * 1024 * 1024 + 123)
+keep = http.client.HTTPSConnection("127.0.0.1", PORT, context=ctx, timeout=30)
+r, d = upload("big.bin", big, conn=keep)
+same = r.status == 200 and hashlib.sha256(open(d["path"], "rb").read()).digest() == hashlib.sha256(big).digest()
+check("5 MB arrive unchanged", same and d.get("size") == len(big), str(d)[:200])
+keep.request("GET", "/api/me", headers={"Cookie": cookie})
+check("the connection is usable after an upload", keep.getresponse().read().startswith(b'{"ok":true'))
+keep.close()
+answer = raw_upload(60 * 1024 * 1024, b"only the start")
+check("a file over the limit is refused before it is sent", " 413 " in answer.split("\r\n")[0] and "too large" in answer, answer[:120])
+raw_upload(1024 * 1024, os.urandom(300 * 1024), read_answer=False)
+time.sleep(1.0)
+left = [f for f in os.listdir(UP) if f.endswith(".part") or f.startswith("raw")]
+check("an upload that is cut off leaves nothing behind", left == [], str(left))
+answer = raw_upload(4, b"abcd")
+check("(the same request, complete, is stored)", " 200 " in answer.split("\r\n")[0] and os.path.exists(os.path.join(UP, "raw.bin")), answer[:120])
+
 # ── wrong passwords are slowed down, then blocked ──
 codes = [req("POST", "/api/login", {"password": f"guess{i}"})[0].status for i in range(6)]
 check("repeated wrong passwords get blocked", codes[-1] == 429, str(codes))

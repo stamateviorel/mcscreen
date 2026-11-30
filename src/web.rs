@@ -176,6 +176,8 @@ struct WebConfig {
     name: String,
     /// One of COLOURS ("" = picked from the name).
     color: String,
+    /// Where uploaded files go: "" = ~/uploads, "off" = no uploads, else a folder.
+    uploads: String,
 }
 
 fn dir() -> PathBuf {
@@ -207,6 +209,7 @@ fn load_config() -> WebConfig {
             "secret" => c.secret = v.to_string(),
             "name" => c.name = v.to_string(),
             "color" => c.color = v.to_string(),
+            "uploads" => c.uploads = v.to_string(),
             _ => {}
         }
     }
@@ -225,14 +228,15 @@ fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
 fn save_config(c: &WebConfig) -> io::Result<()> {
     let text = format!(
         "# mcscreen web interface. Managed by `mcscreen --web ...`.\n\
-         port = {}\nbind = {}\ntls = {}\npassword = {}\nsecret = {}\nname = {}\ncolor = {}\n",
+         port = {}\nbind = {}\ntls = {}\npassword = {}\nsecret = {}\nname = {}\ncolor = {}\nuploads = {}\n",
         c.port,
         c.bind,
         if c.tls { "on" } else { "off" },
         c.password,
         c.secret,
         c.name,
-        c.color
+        c.color,
+        c.uploads
     );
     write_private(&web_path(), text.as_bytes())
 }
@@ -462,6 +466,9 @@ struct Request {
     query: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+    /// Content-Length. The body of an upload is not read with the request:
+    /// it is checked first and then streamed to disk by [`upload`].
+    length: u64,
 }
 
 impl Request {
@@ -513,7 +520,19 @@ fn read_request(conn: &mut Conn, buf: &mut Vec<u8>) -> io::Result<Option<Request
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
         .collect();
-    let length: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let length: u64 = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if method == "POST" && path == "/api/upload" {
+        buf.drain(..head_end + 4);
+        return Ok(Some(Request {
+            method,
+            path: path.to_string(),
+            query: query.to_string(),
+            headers,
+            body: Vec::new(),
+            length,
+        }));
+    }
+    let length = length as usize;
     if length > 65536 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
     }
@@ -527,7 +546,14 @@ fn read_request(conn: &mut Conn, buf: &mut Vec<u8>) -> io::Result<Option<Request
     }
     let body = buf[head_end + 4..total].to_vec();
     buf.drain(..total);
-    Ok(Some(Request { method, path: path.to_string(), query: query.to_string(), headers, body }))
+    Ok(Some(Request {
+        method,
+        path: path.to_string(),
+        query: query.to_string(),
+        headers,
+        body,
+        length: length as u64,
+    }))
 }
 
 const SECURITY_HEADERS: &str = "X-Content-Type-Options: nosniff\r\n\
@@ -687,6 +713,12 @@ fn serve(server: &Server, stream: TcpStream) -> io::Result<()> {
         if req.path == "/ws" {
             return websocket(server, conn, req, buf);
         }
+        if req.method == "POST" && req.path == "/api/upload" {
+            if !upload(server, &mut conn, &req, &mut buf)? {
+                break;
+            }
+            continue;
+        }
         route(server, &mut conn, &req, peer)?;
         if req.header("connection").eq_ignore_ascii_case("close") {
             break;
@@ -810,7 +842,11 @@ fn route(server: &Server, conn: &mut Conn, req: &Request, peer: SocketAddr) -> i
         ("GET", "/api/me") => respond_json(
             conn,
             "200 OK",
-            &format!("{{\"ok\":true,\"version\":\"{}\"}}", env!("CARGO_PKG_VERSION")),
+            &format!(
+                "{{\"ok\":true,\"version\":\"{}\",\"upload\":{}}}",
+                env!("CARGO_PKG_VERSION"),
+                if server.cfg.upload_dir().is_some() { UPLOAD_MAX } else { 0 }
+            ),
         ),
         ("GET", "/api/sessions") => respond_json(conn, "200 OK", &sessions_json()),
         ("POST", "/api/new") => {
@@ -869,6 +905,250 @@ fn route(server: &Server, conn: &mut Conn, req: &Request, peer: SocketAddr) -> i
         }
         _ => respond(conn, "404 Not Found", "text/plain", "", b"not found\n"),
     }
+}
+
+// ───────────────────────────── file upload ─────────────────────────────
+
+/// Largest file the page may upload.
+const UPLOAD_MAX: u64 = 50 * 1024 * 1024;
+/// Space that must stay free on the disk after an upload.
+const UPLOAD_KEEP_FREE: u64 = 100 * 1024 * 1024;
+
+impl WebConfig {
+    /// The folder uploads go to, or None when they are switched off.
+    fn upload_dir(&self) -> Option<PathBuf> {
+        match self.uploads.as_str() {
+            "off" => None,
+            "" => Some(PathBuf::from(env::var_os("HOME").unwrap_or_default()).join("uploads")),
+            dir => Some(PathBuf::from(dir)),
+        }
+    }
+}
+
+/// A file name that is safe to store and to type into a terminal: no folders,
+/// no hidden files, and only letters, digits and `. - _ +` (anything else,
+/// spaces included, becomes `_`).
+fn safe_file_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let mut name: String = base
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+') { c } else { '_' })
+        .collect();
+    name = name.trim_start_matches(['.', '-']).trim_end_matches('.').to_string();
+    if name.chars().count() > 100 {
+        // Keep the ending (.png, .tar.gz) and shorten the front part.
+        let (stem, ext) = match name.rfind('.') {
+            Some(i) if name.len() - i <= 12 => name.split_at(i),
+            _ => (name.as_str(), ""),
+        };
+        let keep = 100usize.saturating_sub(ext.chars().count());
+        name = stem.chars().take(keep).chain(ext.chars()).collect();
+    }
+    if name.is_empty() || name.chars().all(|c| c == '_') {
+        name = "file".into();
+    }
+    name
+}
+
+/// `name`, `name-1`, `name-2` ... with the number before the ending.
+fn numbered(name: &str, n: u32) -> String {
+    if n == 0 {
+        return name.to_string();
+    }
+    match name.rfind('.') {
+        Some(i) if i > 0 => format!("{}-{n}{}", &name[..i], &name[i..]),
+        _ => format!("{name}-{n}"),
+    }
+}
+
+/// Free bytes on the disk holding `dir` (None if that cannot be found out).
+fn free_space(dir: &Path) -> Option<u64> {
+    let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: statvfs fills the zeroed struct for a valid, NUL-terminated path.
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(path.as_ptr(), &mut st) == 0).then(|| st.f_bavail as u64 * st.f_frsize as u64)
+    }
+}
+
+/// Read and drop up to `want` bytes of a request body (what is already in
+/// `buf` first). True when all of it was taken, so the connection is clean.
+fn discard(conn: &mut Conn, buf: &mut Vec<u8>, want: u64, limit: u64) -> bool {
+    let have = (buf.len() as u64).min(want);
+    buf.drain(..have as usize);
+    let mut left = want - have;
+    let mut budget = limit;
+    let started = Instant::now();
+    let mut tmp = [0u8; 16384];
+    while left > 0 {
+        if budget == 0 || started.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
+        let n = (tmp.len() as u64).min(left).min(budget) as usize;
+        match conn.read(&mut tmp[..n]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => {
+                left -= n as u64;
+                budget -= n as u64;
+            }
+        }
+    }
+    true
+}
+
+/// Removes the unfinished file unless the upload completed.
+struct PartFile(PathBuf);
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// `POST /api/upload?name=FILE` with the file as the body: store it in the
+/// upload folder under a safe name that is not taken yet, and answer with its
+/// path. Nothing is read from the body before the request has been checked.
+/// Returns whether the connection can take another request.
+fn upload(server: &Server, conn: &mut Conn, req: &Request, buf: &mut Vec<u8>) -> io::Result<bool> {
+    let length = req.length;
+    let dir = server.cfg.upload_dir();
+    let refusal: Option<(&str, String)> = if !req.same_origin(false) {
+        Some(("403 Forbidden", "wrong origin".into()))
+    } else if !server.authed(req) {
+        Some(("401 Unauthorized", "login".into()))
+    } else if dir.is_none() {
+        Some(("403 Forbidden", "Uploads are switched off on this server".into()))
+    } else if req.header("transfer-encoding") != "" || req.header("content-length").is_empty() {
+        Some(("411 Length Required", "The upload must say how large it is".into()))
+    } else if length == 0 {
+        Some(("400 Bad Request", "The file is empty".into()))
+    } else if length > UPLOAD_MAX {
+        Some((
+            "413 Payload Too Large",
+            format!("The file is too large (limit: {} MB)", UPLOAD_MAX / 1024 / 1024),
+        ))
+    } else {
+        None
+    };
+    let refuse = |conn: &mut Conn, buf: &mut Vec<u8>, status: &str, msg: &str| -> io::Result<bool> {
+        let body = format!("{{\"error\":\"{}\"}}", json_escape(msg));
+        if req.header("transfer-encoding") != "" {
+            respond_json(conn, status, &body)?;
+            return Ok(false); // a body of unknown length follows: hang up
+        }
+        // A small body is taken first, so the browser gets the answer and not
+        // a broken connection; a large one is answered at once and cut off.
+        if length <= 4 * 1024 * 1024 {
+            let clean = discard(conn, buf, length, length);
+            respond_json(conn, status, &body)?;
+            Ok(clean)
+        } else {
+            respond_json(conn, status, &body)?;
+            discard(conn, buf, length, 8 * 1024 * 1024);
+            Ok(false)
+        }
+    };
+    if let Some((status, msg)) = refusal {
+        return refuse(conn, buf, status, &msg);
+    }
+    let dir = dir.unwrap_or_default();
+    let name = safe_file_name(&percent_decode(query_param(&req.query, "name").unwrap_or("")));
+
+    // The folder: made on first use, private to this user.
+    if !dir.is_dir() {
+        let made = fs::create_dir_all(&dir)
+            .and_then(|()| fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)));
+        if let Err(e) = made {
+            return refuse(conn, buf, "500 Internal Server Error", &format!("Cannot create {}: {e}", dir.display()));
+        }
+    }
+    // Left-overs of uploads that were cut off (older than an hour).
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(3600)));
+        if file.starts_with(".upload-") && file.ends_with(".part") && old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    if free_space(&dir).is_some_and(|free| free < length + UPLOAD_KEEP_FREE) {
+        return refuse(conn, buf, "507 Insufficient Storage", "Not enough free disk space on the server");
+    }
+
+    let part = PartFile(dir.join(format!(".upload-{}.part", hex(&random_bytes(8)?))));
+    let opened = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part.0);
+    let mut file = match opened {
+        Ok(f) => f,
+        Err(e) => {
+            return refuse(conn, buf, "500 Internal Server Error", &format!("Cannot write to {}: {e}", dir.display()));
+        }
+    };
+    // The body: what came with the headers, then the rest from the connection.
+    let mut left = length;
+    let have = (buf.len() as u64).min(left) as usize;
+    let mut stored = file.write_all(&buf[..have]);
+    buf.drain(..have);
+    left -= have as u64;
+    let mut tmp = vec![0u8; 65536];
+    while left > 0 {
+        let want = (tmp.len() as u64).min(left) as usize;
+        let n = match conn.read(&mut tmp[..want]) {
+            Ok(0) => return Ok(false), // the browser gave up; `part` is removed
+            Ok(n) => n,
+            Err(e) => return Err(e),
+        };
+        left -= n as u64;
+        if stored.is_ok() {
+            stored = file.write_all(&tmp[..n]);
+        }
+    }
+    if let Err(e) = stored.and_then(|()| file.flush()) {
+        respond_json(
+            conn,
+            "500 Internal Server Error",
+            &format!("{{\"error\":\"{}\"}}", json_escape(&format!("Could not store the file: {e}"))),
+        )?;
+        return Ok(true);
+    }
+    drop(file);
+
+    // A name that is free: claimed by creating it, then replaced by the upload.
+    // (An existing file is never overwritten.)
+    for n in 0..10_000 {
+        let target = dir.join(numbered(&name, n));
+        match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&target) {
+            Ok(_) => {
+                if let Err(e) = fs::rename(&part.0, &target) {
+                    let _ = fs::remove_file(&target);
+                    return Err(e);
+                }
+                let shown = target.to_string_lossy();
+                respond_json(
+                    conn,
+                    "200 OK",
+                    &format!(
+                        "{{\"ok\":true,\"path\":\"{}\",\"name\":\"{}\",\"size\":{length}}}",
+                        json_escape(&shown),
+                        json_escape(&numbered(&name, n))
+                    ),
+                )?;
+                return Ok(true);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                respond_json(
+                    conn,
+                    "500 Internal Server Error",
+                    &format!("{{\"error\":\"{}\"}}", json_escape(&format!("Could not store the file: {e}"))),
+                )?;
+                return Ok(true);
+            }
+        }
+    }
+    respond_json(conn, "500 Internal Server Error", "{\"error\":\"Too many files with this name\"}")?;
+    Ok(true)
 }
 
 // ───────────────────────────── terminal over WebSocket ─────────────────────────────
@@ -1473,6 +1753,10 @@ fn status() -> i32 {
     }
     let active = systemctl(&["is-active", UNIT]).unwrap_or_else(|e| e);
     println!("Service: {active}");
+    match c.upload_dir() {
+        Some(dir) => println!("Uploads go to: {}", dir.display()),
+        None => println!("Uploads: switched off"),
+    }
     print_links(&c);
     0
 }
@@ -1570,12 +1854,61 @@ mcscreen --web status   is it running, and at which addresses
 mcscreen --web password change the password
 mcscreen --web name [NAME [COLOUR]]
                         the app's name and colour on phones (to tell servers apart)
+mcscreen --web uploads [DIR|on|off]
+                        where files uploaded from the page go (default: ~/uploads)
 mcscreen --web cert [NAME...]
                         new certificate; extra host names or addresses can be added
 mcscreen --web run      run the server in the foreground (what the service does)
 ";
 
 /// `mcscreen --web ...`
+/// `mcscreen --web uploads [DIR|on|off]`
+fn uploads(args: &[String]) -> i32 {
+    let mut c = load_config();
+    let show = |c: &WebConfig| match c.upload_dir() {
+        Some(dir) => println!(
+            "Uploads from the page go to: {}  (limit: {} MB per file)",
+            dir.display(),
+            UPLOAD_MAX / 1024 / 1024
+        ),
+        None => println!("Uploads from the page are switched off."),
+    };
+    let Some(arg) = args.first() else {
+        show(&c);
+        println!("Change with:  mcscreen --web uploads DIR|on|off");
+        return 0;
+    };
+    c.uploads = match arg.as_str() {
+        "off" => "off".into(),
+        "on" => String::new(),
+        dir => {
+            let path = Path::new(dir);
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                env::current_dir().unwrap_or_default().join(path)
+            };
+            if path.exists() && !path.is_dir() {
+                eprintln!("mcscreen: {} is not a folder", path.display());
+                return 2;
+            }
+            let text = path.to_string_lossy().into_owned();
+            if text.chars().any(char::is_control) {
+                eprintln!("mcscreen: that folder name cannot be used");
+                return 2;
+            }
+            text
+        }
+    };
+    if let Err(e) = save_config(&c) {
+        eprintln!("mcscreen: cannot write {}: {e}", web_path().display());
+        return 1;
+    }
+    restart_if_running();
+    show(&c);
+    0
+}
+
 pub fn main(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("on") => on(&args[1..]),
@@ -1585,6 +1918,7 @@ pub fn main(args: &[String]) -> i32 {
         Some("password") | Some("passwd") => password(),
         Some("cert") => cert(&args[1..]),
         Some("name") => name(&args[1..]),
+        Some("uploads") | Some("upload") => uploads(&args[1..]),
         _ => {
             eprint!("{USAGE}");
             2
@@ -1650,5 +1984,28 @@ mod tests {
         assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
         assert_eq!(query_param("id=1.a&cols=80", "cols"), Some("80"));
         assert_eq!(percent_decode("12.a%20b%2Fc"), "12.a b/c");
+    }
+
+    #[test]
+    fn upload_names() {
+        assert_eq!(safe_file_name("photo.jpg"), "photo.jpg");
+        assert_eq!(safe_file_name("../../etc/passwd"), "passwd");
+        assert_eq!(safe_file_name("C:\\Users\\me\\My File (1).PDF"), "My_File__1_.PDF");
+        assert_eq!(safe_file_name(".bashrc"), "bashrc");
+        assert_eq!(safe_file_name("..."), "file");
+        assert_eq!(safe_file_name(""), "file");
+        assert_eq!(safe_file_name("a;rm -rf $HOME`x`.txt"), "a_rm_-rf__HOME_x_.txt");
+        assert_eq!(safe_file_name("-rf"), "rf");
+        assert_eq!(safe_file_name("été ñ.png"), "été_ñ.png");
+        let long = safe_file_name(&format!("{}.tar.gz", "x".repeat(300)));
+        assert_eq!(long.chars().count(), 100);
+        assert!(long.ends_with(".gz"));
+        assert_eq!(numbered("a.png", 0), "a.png");
+        assert_eq!(numbered("a.png", 2), "a-2.png");
+        assert_eq!(numbered("notes", 1), "notes-1");
+        let on = WebConfig::default();
+        assert!(on.upload_dir().is_some_and(|d| d.ends_with("uploads")));
+        let off = WebConfig { uploads: "off".into(), ..Default::default() };
+        assert_eq!(off.upload_dir(), None);
     }
 }

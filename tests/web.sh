@@ -36,6 +36,23 @@ serve
 python3 -I "$HERE/web-api.py" "$PORT" "$CERT" test-pass-123 || rc=1
 stop; allquit
 
+echo "──────── upload folder settings ────────"
+t(){ if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1 (got: $2)"; rc=1; fi; }
+curlq(){ curl -s --cacert "$CERT" -b jar -c jar -H "Origin: https://127.0.0.1:$PORT" "$@"; }
+login(){ rm -f jar; curlq -o /dev/null -H 'Content-Type: application/json' -d '{"password":"test-pass-123"}' "https://127.0.0.1:$PORT/api/login"; }
+"$BIN" --web uploads "$S/my files" > /dev/null; serve; login
+out=$(curlq --data-binary "custom" -H 'Content-Type: application/octet-stream' "https://127.0.0.1:$PORT/api/upload?name=c.txt")
+t "uploads go to the folder that was set" "$(cat "$S/my files/c.txt" 2>/dev/null)" "custom"
+t "its path is reported" "$(echo "$out" | grep -c "my files/c.txt")" "1"
+stop
+"$BIN" --web uploads off > /dev/null; serve; login
+code=$(curlq -o off.json -w '%{http_code}' --data-binary "nope" -H 'Content-Type: application/octet-stream' "https://127.0.0.1:$PORT/api/upload?name=d.txt")
+t "uploads switched off: refused" "$code $(grep -c 'switched off' off.json)" "403 1"
+t "and the page is told so" "$(curlq "https://127.0.0.1:$PORT/api/me" | grep -c '"upload":0')" "1"
+stop
+"$BIN" --web uploads on > /dev/null
+t "switched on again: the default folder" "$("$BIN" --web uploads | grep -c "$HOME/uploads")" "1"
+
 if node -e "require('playwright')" 2>/dev/null; then
   echo "──────── page in a phone-sized browser ────────"
   rm -f webvim.txt; screen -dmS aa; screen -dmS bb

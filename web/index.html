@@ -44,6 +44,12 @@
     </div>
     <div id="h-start" class="selhandle" hidden aria-hidden="true"></div>
     <div id="h-end" class="selhandle" hidden aria-hidden="true"></div>
+    <div id="upbar" hidden role="status">
+      <div id="upbar-fill"></div>
+      <span id="upbar-text"></span>
+      <button type="button" id="upbar-cancel">Cancel</button>
+    </div>
+    <div id="drop" hidden>Drop the file here to upload it</div>
     <div id="toast" role="status" hidden></div>
     <div id="overlay" hidden>
       <p id="overlay-text"></p>
@@ -102,6 +108,7 @@
     <hr>
     <button type="button" data-act="copy">Copy screen text</button>
     <button type="button" data-act="paste">Paste</button>
+    <button type="button" data-act="upload" id="upload-btn" hidden>Upload file to the server</button>
     <div class="row">
       <span>Text size</span>
       <button type="button" data-act="smaller" aria-label="Smaller text">A&minus;</button>
@@ -130,6 +137,8 @@
     </div>
   </form>
 </dialog>
+
+<input id="file" type="file" multiple hidden>
 
 <script src="/vendor/xterm.js"></script>
 <script src="/vendor/addon-fit.js"></script>

@@ -18,6 +18,7 @@ const state = {
   fullWidth: 0,
   kbd: false,            // does the user want the on-screen keyboard?
   kbdWas: false,         // was it showing at the last look?
+  upload: 0,             // largest file the server takes (0 = uploads are off)
 };
 
 // ───────────── server calls ─────────────
@@ -1054,6 +1055,11 @@ $('#menu').addEventListener('click', async (ev) => {
     if (prompt) prompt.prompt();
     return;
   }
+  if (act === 'upload') {
+    $('#menu').close();
+    $('#file').click(); // the phone's own picker: files, photos, camera
+    return;
+  }
   if (act === 'smaller') return setFont(state.font - 1);
   if (act === 'bigger') return setFont(state.font + 1);
   $('#menu').close();
@@ -1101,12 +1107,166 @@ $('#menu').addEventListener('click', async (ev) => {
   refocus();
 });
 
+// ───────────── upload ─────────────
+// A file is stored on the server (in its upload folder) and its path is then
+// put on the command line of the session, ready to be used - for example as a
+// file or picture for Claude Code to read.
+
+const up = { busy: false, xhr: null, stop: false };
+
+// A path as it can be typed into a shell.
+function shellQuote(path) {
+  return /^[\w@%+=:,./-]+$/.test(path) ? path : `'${path.replace(/'/g, "'\\''")}'`;
+}
+
+function megabytes(bytes) {
+  return `${Math.round(bytes / 1024 / 1024)} MB`;
+}
+
+function showUpload(text, fraction) {
+  $('#upbar').hidden = text === null;
+  if (text === null) return;
+  $('#toast').hidden = true; // it would lie over the bar
+  $('#upbar-text').textContent = `${text}  ${Math.round(fraction * 100)}%`;
+  $('#upbar-fill').style.width = `${Math.round(fraction * 100)}%`;
+}
+
+function sendFile(file, name, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    up.xhr = xhr;
+    xhr.open('POST', `/api/upload?name=${encodeURIComponent(name)}`);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = (ev) => { if (ev.lengthComputable) onProgress(ev.loaded / ev.total); };
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch (_) { /* no body */ }
+      if (xhr.status === 401) {
+        showLogin();
+        reject(new Error('Signed out'));
+      } else if (xhr.status < 200 || xhr.status >= 300 || !data.path) {
+        reject(new Error(data.error || `The server refused the file (${xhr.status})`));
+      } else {
+        resolve(data);
+      }
+    };
+    xhr.onerror = () => reject(new Error('The connection was lost during the upload'));
+    xhr.onabort = () => reject(new Error('Cancelled'));
+    xhr.send(file);
+  });
+}
+
+async function uploadFiles(list, pasted) {
+  const files = [...list];
+  if (!files.length) return;
+  if (!state.upload) return alertBox('Uploads are switched off on this server.');
+  if (up.busy) return toast('An upload is already running');
+  const id = state.current;
+  const view = state.open.get(id);
+  const problems = [];
+  const good = files.filter((f) => {
+    if (f.size === 0) problems.push(`${f.name}: empty (or a folder)`);
+    else if (f.size > state.upload) problems.push(`${f.name}: larger than ${megabytes(state.upload)}`);
+    else return true;
+    return false;
+  });
+  up.busy = true;
+  up.stop = false;
+  const done = [];
+  try {
+    for (let i = 0; i < good.length && !up.stop; i++) {
+      const file = good[i];
+      let name = file.name || 'file';
+      // A pasted screenshot is always called "image.png": give it the time.
+      if (pasted && /^image\.\w+$/.test(name)) {
+        const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+        name = `screenshot-${stamp}${name.slice(5)}`;
+      }
+      const label = good.length > 1 ? `${name} (${i + 1} of ${good.length})` : name;
+      showUpload(`Uploading ${label}`, 0);
+      try {
+        const saved = await sendFile(file, name, (part) => showUpload(`Uploading ${label}`, part));
+        done.push(saved.path);
+      } catch (e) {
+        if (e.message === 'Signed out') return;
+        if (e.message !== 'Cancelled') problems.push(`${name}: ${e.message}`);
+      }
+    }
+  } finally {
+    up.busy = false;
+    up.xhr = null;
+    showUpload(null);
+  }
+  if (done.length) {
+    const text = `${done.map(shellQuote).join(' ')} `;
+    const there = state.open.get(id) === view && view && view.ws && view.ws.readyState === WebSocket.OPEN;
+    if (there) {
+      view.term.paste(text); // on the command line of the session it was started from
+      toast(done.length > 1 ? `${done.length} files uploaded` : 'Uploaded');
+    } else {
+      await ask('Saved on the server as', { readonlyText: done.join('\n') });
+    }
+  }
+  if (problems.length) await alertBox(`Not uploaded:\n${problems.join('\n')}`);
+  refocus(); // the file picker and the Cancel button took the focus
+}
+
+$('#file').addEventListener('change', (ev) => {
+  const files = [...ev.target.files];
+  ev.target.value = ''; // the same file can be picked again
+  uploadFiles(files, false);
+});
+$('#upbar-cancel').addEventListener('pointerdown', (ev) => ev.preventDefault()); // keep the focus
+$('#upbar-cancel').addEventListener('click', () => {
+  up.stop = true;
+  if (up.xhr) up.xhr.abort();
+});
+
+// Files dragged onto the page (laptop).
+let dragDepth = 0;
+const hasFiles = (ev) => !!ev.dataTransfer && [...ev.dataTransfer.types].includes('Files');
+document.addEventListener('dragenter', (ev) => {
+  if (!hasFiles(ev) || $('#app').hidden) return;
+  ev.preventDefault();
+  dragDepth++;
+  $('#drop').hidden = false;
+});
+document.addEventListener('dragover', (ev) => {
+  if (!hasFiles(ev)) return;
+  ev.preventDefault(); // otherwise the browser opens the file instead
+  ev.dataTransfer.dropEffect = $('#app').hidden ? 'none' : 'copy';
+});
+document.addEventListener('dragleave', (ev) => {
+  if (!hasFiles(ev)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) $('#drop').hidden = true;
+});
+document.addEventListener('drop', (ev) => {
+  if (!hasFiles(ev)) return;
+  ev.preventDefault();
+  dragDepth = 0;
+  $('#drop').hidden = true;
+  if (!$('#app').hidden) uploadFiles(ev.dataTransfer.files, false);
+});
+
+// A screenshot or file pasted with Ctrl+V. Pasted text is left to the terminal.
+document.addEventListener('paste', (ev) => {
+  const data = ev.clipboardData;
+  if (!data || !data.files || !data.files.length || data.getData('text/plain')) return;
+  if ($('#app').hidden || ev.target.closest('dialog')) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  uploadFiles(data.files, true);
+}, true);
+
 // ───────────── start ─────────────
 
 async function startApp() {
   $('#login').hidden = true;
   $('#app').hidden = false;
   layout();
+  try { state.upload = (await api('/api/me')).upload || 0; } catch (_) { state.upload = 0; }
+  $('#upload-btn').hidden = !state.upload;
   await refresh();
   clearInterval(state.timer);
   state.timer = setInterval(() => { if (!document.hidden) refresh(); }, 3000);

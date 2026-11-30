@@ -281,3 +281,38 @@ dialog::backdrop { background: rgba(0, 0, 0, .6); }
 }
 #h-start::before { right: 50%; border-radius: 50% 0 50% 50%; }
 #h-end::before { left: 50%; border-radius: 0 50% 50% 50%; }
+
+/* Upload: progress at the top of the terminal, and the drop target. */
+#upbar {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 8px;
+  z-index: 7;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 4px 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .7);
+  overflow: hidden;
+}
+#upbar-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: var(--accent); opacity: .25; }
+#upbar-text { position: relative; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#upbar-cancel { position: relative; flex: none; min-height: 36px; }
+#drop {
+  position: absolute;
+  inset: 6px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--accent);
+  border-radius: 12px;
+  background: rgba(0, 0, 0, .8);
+  color: var(--accent);
+  font-weight: 600;
+  pointer-events: none;
+}

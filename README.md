@@ -171,6 +171,15 @@ In the page:
   otherwise; `Ctrl+V` pastes (`Ctrl+Shift+C` / `Ctrl+Shift+V` work too). To
   send a real `Ctrl+V` to a program, use the `Ctrl` key of the bottom row.
   If a program inside uses the mouse itself, hold `Shift` while selecting.
+- **Upload files to the server:** "Upload file to the server" in the menu
+  opens the phone's picker (files, photos, camera); on a laptop you can also
+  drag files onto the page or paste a screenshot with `Ctrl+V`. The file is
+  stored in `~/uploads` on the server and its path is put on the command line
+  of the session, ready to use - for example to hand a file or picture to
+  Claude Code. Up to 50 MB per file; an existing file is never overwritten
+  (the new one gets a number); names are reduced to letters, digits and
+  `. - _ +`. Another folder: `mcscreen --web uploads DIR`; no uploads at all:
+  `mcscreen --web uploads off`.
 - The phone's keyboard appears only when asked for: with `⌨` or a tap on the
   terminal. Scrolling, the key bar and new output never bring it up, and once
   put away it stays away.

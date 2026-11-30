@@ -352,6 +352,52 @@ const current = (page) => page.evaluate(() => state.current);
   await page.locator('#bottom').tap().catch(() => {});
   await page.locator('.term:not([hidden])').tap({ position: { x: 150, y: 200 } });
   check('a plain tap focuses the terminal', await page.evaluate(() => document.activeElement.classList.contains('xterm-helper-textarea')));
+  // ── upload a file to the server ──
+  const fs = require('fs');
+  const UP = `${process.env.HOME}/uploads`;
+  const onDisk = (name) => { try { return fs.readFileSync(`${UP}/${name}`, 'utf8'); } catch (_) { return null; } };
+  await page.locator('#more').tap();
+  check('the menu offers Upload', await page.locator('#upload-btn').isVisible());
+  await page.locator('#menu [data-act=dismiss]').tap();
+  await type(page, 'clear');
+  await page.keyboard.type('cat ');
+  await page.setInputFiles('#file', { name: 'web note (1).txt', mimeType: 'text/plain', buffer: Buffer.from('upload-works-41\n') });
+  check('a picked file is stored on the server', await waitFor(() => onDisk('web_note__1_.txt') === 'upload-works-41\n', 5000));
+  check('its path is put on the command line', await waitText(page, 'web_note__1_.txt'));
+  await page.keyboard.press('Enter');
+  check('and can be used right away (cat shows the file)', await waitText(page, 'upload-works-41'));
+  check('the progress bar is gone afterwards', !(await page.locator('#upbar').isVisible()));
+  await page.keyboard.type('cat ');
+  await page.setInputFiles('#file', [
+    { name: 'one.txt', mimeType: 'text/plain', buffer: Buffer.from('first-of-two\n') },
+    { name: 'two.txt', mimeType: 'text/plain', buffer: Buffer.from('second-of-two\n') }]);
+  await waitText(page, 'two.txt');
+  await page.keyboard.press('Enter');
+  check('several files at once: all paths arrive', await waitText(page, 'first-of-two') && await waitText(page, 'second-of-two'));
+  await page.setInputFiles('#file', { name: 'one.txt', mimeType: 'text/plain', buffer: Buffer.from('newer\n') });
+  check('the same name again does not overwrite', await waitFor(() => onDisk('one-1.txt') === 'newer\n', 5000) && onDisk('one.txt') === 'first-of-two\n');
+  await page.locator('#keys [data-mod=ctrl]').tap(); await page.keyboard.type('u');
+  // too large: refused in the page, nothing is sent
+  await page.evaluate(() => { state.realUpload = state.upload; state.upload = 5; });
+  await page.setInputFiles('#file', { name: 'huge.txt', mimeType: 'text/plain', buffer: Buffer.from('more than five bytes') });
+  check('a file over the limit is refused with a message', await waitFor(async () => (await page.locator('#ask-title').textContent()).includes('huge.txt: larger than'), 3000));
+  await page.locator('#ask-ok').tap();
+  await page.evaluate(() => { state.upload = state.realUpload; });
+  check('and is not stored', onDisk('huge.txt') === null);
+  // slow connection: progress shows, Cancel stops it and leaves nothing behind
+  await cdp.send('Network.enable');
+  await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: 150 * 1024 });
+  await page.setInputFiles('#file', { name: 'slow.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(3 * 1024 * 1024, 7) });
+  check('a running upload shows its progress', await waitFor(async () => (await page.locator('#upbar').isVisible()) && (await page.locator('#upbar-text').textContent()).includes('Uploading slow.bin'), 3000));
+  await page.screenshot({ path: `${SHOTS}/11-uploading.png` });
+  await page.locator('#upbar-cancel').tap();
+  check('Cancel stops it', await waitFor(async () => !(await page.locator('#upbar').isVisible()), 3000));
+  await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  await sleep(1500);
+  const leftovers = fs.readdirSync(UP).filter((f) => f.startsWith('slow') || f.endsWith('.part'));
+  check('and nothing of it stays on the server', leftovers.length === 0, JSON.stringify(leftovers));
+  check('the command line was left alone', !(await text(page)).includes('slow.bin'));
+  check('the terminal has the focus again', await focused());
   await type(page, 'clear; echo first-tab-mark');
   await waitText(page, 'first-tab-mark');
 
@@ -488,6 +534,32 @@ const current = (page) => page.evaluate(() => state.current);
     await waitText(d, 'echo ctrl-v-');
     await d.keyboard.press('Enter');
     check('desktop: Ctrl+V pastes', await waitText(d, 'ctrl-v-14'));
+    // files dragged onto the page, and a pasted screenshot
+    const dfs = require('fs');
+    const DUP = `${process.env.HOME}/uploads`;
+    await d.keyboard.type('cat ');
+    const shown = await d.evaluate(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File(['dropped-77\n'], 'dropped.txt', { type: 'text/plain' }));
+      const fire = (type) => document.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
+      fire('dragenter');
+      const during = !document.querySelector('#drop').hidden;
+      const taken = !fire('dragover'); // prevented: the browser must not open the file
+      fire('drop');
+      return { during, taken, after: !document.querySelector('#drop').hidden };
+    });
+    check('desktop: dragging a file over the page shows where to drop', shown.during && shown.taken && !shown.after, JSON.stringify(shown));
+    await waitText(d, 'dropped.txt');
+    await d.keyboard.press('Enter');
+    check('desktop: a dropped file is uploaded and usable', await waitText(d, 'dropped-77'));
+    await d.evaluate(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array([137, 80, 78, 71])], 'image.png', { type: 'image/png' }));
+      document.querySelector('.xterm-helper-textarea').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    });
+    check('desktop: a pasted screenshot is uploaded under a dated name', await waitFor(() => dfs.readdirSync(DUP).some((f) => /^screenshot-\d{8}-\d{6}\.png$/.test(f)), 5000), JSON.stringify(dfs.readdirSync(DUP)));
+    check('desktop: its path is on the command line', await waitText(d, 'screenshot-'));
+    await d.keyboard.press('Control+u');
     check('desktop: no JavaScript errors', derr.length === 0, JSON.stringify(derr));
     await d.evaluate(() => api('/api/kill', { id: state.current }));
     await dctx.close();
