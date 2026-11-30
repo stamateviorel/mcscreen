@@ -398,6 +398,80 @@ const current = (page) => page.evaluate(() => state.current);
   check('and nothing of it stays on the server', leftovers.length === 0, JSON.stringify(leftovers));
   check('the command line was left alone', !(await text(page)).includes('slow.bin'));
   check('the terminal has the focus again', await focused());
+  // ── commands from the history, suggested while typing ──
+  fs.writeFileSync(`${process.env.HOME}/.bash_history`, 'ls -la /tmp\necho history-beta-$((50+5))\necho history-alpha-$((40+2))\ndate +%s\n');
+  await page.evaluate(() => { hist.own = []; return loadHistory(); }); // without the commands of the tests above
+  const sugg = () => page.evaluate(() => (document.querySelector('#sugg').hidden ? null : [...document.querySelectorAll('#sugg .sugg-item')].map((b) => b.textContent)));
+  const waitSugg = (fn, ms = 3000) => waitFor(async () => fn(await sugg()), ms);
+  await type(page, 'clear');
+  await sleep(300);
+  check('empty command line: no suggestions', (await sugg()) === null);
+  await page.keyboard.type('echo hi');
+  check('typing at the prompt offers matching commands, newest first',
+    await waitSugg((l) => l && l.length === 2 && l[0] === 'echo history-alpha-$((40+2))' && l[1] === 'echo history-beta-$((50+5))'), JSON.stringify(await sugg()));
+  await page.screenshot({ path: `${SHOTS}/13-suggestions.png` });
+  const fitsIn = await page.evaluate(() => { const r = document.querySelector('#sugg').getBoundingClientRect(), t = document.querySelector('#terms').getBoundingClientRect(); return r.top >= t.top && r.bottom <= t.bottom && r.left >= t.left && r.right <= t.right; });
+  check('the list stays inside the terminal area', fitsIn);
+  await page.keyboard.type('story-b');
+  check('typing on narrows the list', await waitSugg((l) => l && l.length === 1 && l[0].includes('beta')), JSON.stringify(await sugg()));
+  await page.locator('#sugg .sugg-item').first().tap();
+  const cmdLine = () => page.evaluate(() => { const p = promptLine(state.open.get(state.current)); return p ? p.typed + p.rest : null; });
+  check('tapping a suggestion puts it on the command line', await waitFor(async () => (await cmdLine()) === 'echo history-beta-$((50+5))', 3000), JSON.stringify(await cmdLine()));
+  check('the terminal keeps the focus', await focused());
+  await page.keyboard.press('Enter');
+  check('and it runs as typed (Enter is left to you)', await waitText(page, 'history-beta-55'));
+  await page.keyboard.type('echo history-a');
+  await waitSugg((l) => l && l.length === 1);
+  await page.keyboard.press('ArrowRight');
+  await waitFor(async () => (await cmdLine()) === 'echo history-alpha-$((40+2))', 3000);
+  await page.keyboard.press('Enter');
+  check('right arrow at the end of the line takes the first suggestion', await waitText(page, 'history-alpha-42'));
+  await page.keyboard.type('tmp');
+  check('a word from the middle of a command finds it too', await waitSugg((l) => l && l.includes('ls -la /tmp')), JSON.stringify(await sugg()));
+  await page.locator('#sugg-close').tap();
+  await page.keyboard.type('x');
+  await sleep(400);
+  check('the cross hides the list for this command line', (await sugg()) === null);
+  await page.locator('#keys [data-mod=ctrl]').tap(); await page.keyboard.type('u');
+  await type(page, 'echo own-command-$((3+4))'); // Enter right behind the last letter, before its echo
+  await waitText(page, 'own-command-7');
+  await sleep(500);
+  check('the whole command is kept, not a half-echoed one', (await page.evaluate(() => hist.own[0])) === 'echo own-command-$((3+4))', JSON.stringify(await page.evaluate(() => hist.own.slice(0, 3))));
+  await page.keyboard.type('echo own');
+  check('a command entered in the page is offered next time', await waitSugg((l) => l && l[0] === 'echo own-command-$((3+4))'), JSON.stringify(await sugg()));
+  await page.locator('#keys [data-mod=ctrl]').tap(); await page.keyboard.type('u');
+  await type(page, 'cat');
+  await sleep(500);
+  await page.keyboard.type('echo hi');
+  await sleep(500);
+  check('inside a program (no shell prompt): no suggestions', (await sugg()) === null, JSON.stringify(await sugg()));
+  await page.keyboard.press('Enter');
+  await page.locator('#keys [data-mod=ctrl]').tap(); await page.keyboard.type('c');
+  await sleep(300);
+  check('what is typed inside a program is not kept', !(await page.evaluate(() => hist.own.includes('echo hi'))));
+  // the whole history, with a filter
+  await page.locator('#more').tap();
+  await page.locator('#menu [data-act=history]').tap();
+  check('the menu opens the command history', await waitFor(async () => (await page.locator('#hist-list .sugg-item').count()) >= 5, 3000));
+  await page.locator('#hist-q').fill('DATE');
+  check('the filter narrows it (any case)', await waitFor(async () => (await page.locator('#hist-list .sugg-item').allTextContents()).join('|') === 'date +%s', 3000));
+  await page.locator('#hist-list .sugg-item').first().tap();
+  check('picking one puts it on the command line', await waitFor(async () => (await cmdLine()) === 'date +%s', 3000) && !(await page.locator('#hist').isVisible()));
+  await page.locator('#keys [data-mod=ctrl]').tap(); await page.keyboard.type('u');
+  // switched off in the menu
+  await page.locator('#more').tap();
+  await page.locator('#hist-on').uncheck();
+  await page.locator('#menu [data-act=dismiss]').tap();
+  await page.keyboard.type('echo hi');
+  await sleep(500);
+  check('switched off in the menu: no suggestions', (await sugg()) === null);
+  await page.locator('#more').tap();
+  await page.locator('#hist-on').check();
+  await page.locator('#menu [data-act=dismiss]').tap();
+  check('switched on again: they are back', await waitSugg((l) => l && l.length >= 2));
+  await page.locator('#keys [data-mod=ctrl]').tap(); await page.keyboard.type('u');
+  await sleep(300);
+
   // ── more sessions than fit in the top row ──
   const arrows = () => page.evaluate(() => ({ left: !document.querySelector('#chips-left').hidden, right: !document.querySelector('#chips-right').hidden }));
   let ar = await arrows();

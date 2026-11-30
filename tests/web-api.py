@@ -298,6 +298,21 @@ r, _ = req("POST", "/api/kill", {"id": g}, cookie=cookie)
 time.sleep(0.5)
 check("kill", r.status == 200 and ".gamma" not in screen_ls())
 
+# ── shell history ──
+with open(os.path.join(os.environ["HOME"], ".bash_history"), "w") as f:
+    f.write("ls -la\n#1700000000\ngit status\nls -la\necho \"quoted\" é\ngit status\n")
+with open(os.path.join(os.environ["HOME"], ".zsh_history"), "w") as f:
+    f.write(": 1700000001:0;make test\n")
+r, body = req("GET", "/api/history")
+check("history needs a login", r.status == 401, body[:80])
+r, body = req("GET", "/api/history", cookie=cookie)
+check("history: newest first, each command once, no time stamps",
+      r.status == 200 and json.loads(body) == ["git status", 'echo "quoted" é', "ls -la", "make test"], body[:200])
+os.remove(os.path.join(os.environ["HOME"], ".bash_history"))
+os.remove(os.path.join(os.environ["HOME"], ".zsh_history"))
+r, body = req("GET", "/api/history", cookie=cookie)
+check("no history file: an empty list", r.status == 200 and json.loads(body) == [], body[:80])
+
 # ── file upload ──
 import hashlib, stat
 UP = os.path.join(os.environ["HOME"], "uploads")

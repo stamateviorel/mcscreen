@@ -47,7 +47,7 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid 
   gap: 12px;
 }
 #login h1 { margin: 0 0 8px; font: 600 22px ui-monospace, Menlo, Consolas, monospace; color: var(--accent); }
-#login input, #ask-input {
+#login input, #ask-input, #hist-q {
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -337,3 +337,49 @@ dialog::backdrop { background: rgba(0, 0, 0, .6); }
 }
 #chips-left { left: 0; background: linear-gradient(to right, var(--panel) 65%, transparent); text-align: left; }
 #chips-right { right: 0; background: linear-gradient(to left, var(--panel) 65%, transparent); text-align: right; }
+
+/* Commands from the history, offered next to the cursor. */
+#sugg {
+  position: absolute;
+  left: 4px;
+  z-index: 5;
+  width: min(calc(100% - 8px), 560px);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .7);
+  overflow: hidden;
+}
+#sugg-list { display: flex; flex-direction: column; }
+#sugg.up #sugg-list { flex-direction: column-reverse; } /* best match nearest the command line */
+.sugg-item {
+  border: 0;
+  border-radius: 0;
+  background: none;
+  min-height: 36px;
+  padding: 0 40px 0 10px;
+  text-align: left;
+  font: 13px ui-monospace, Menlo, Consolas, monospace;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#sugg .sugg-item + .sugg-item { border-top: 1px solid var(--line); }
+#sugg.up .sugg-item + .sugg-item { border-top: 0; border-bottom: 1px solid var(--line); }
+#sugg-close {
+  position: absolute;
+  top: 0;
+  right: 0;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border: 0;
+  background: var(--panel);
+  color: var(--dim);
+  font-size: 20px;
+}
+#hist-title { font-weight: 600; }
+#hist-list { display: flex; flex-direction: column; overflow-y: auto; min-height: 60px; max-height: 50vh; border: 1px solid var(--line); border-radius: 8px; }
+#hist-list:empty { display: none; }
+#hist-list .sugg-item { flex: none; padding-right: 10px; min-height: 40px; }
+#hist-list .sugg-item + .sugg-item { border-top: 1px solid var(--line); }

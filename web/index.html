@@ -48,6 +48,10 @@
     </div>
     <div id="h-start" class="selhandle" hidden aria-hidden="true"></div>
     <div id="h-end" class="selhandle" hidden aria-hidden="true"></div>
+    <div id="sugg" hidden aria-label="Commands from the history">
+      <div id="sugg-list"></div>
+      <button type="button" id="sugg-close" aria-label="Hide the suggestions" title="Hide the suggestions">&times;</button>
+    </div>
     <div id="upbar" hidden role="status">
       <div id="upbar-fill"></div>
       <span id="upbar-text"></span>
@@ -113,12 +117,14 @@
     <button type="button" data-act="copy">Copy screen text</button>
     <button type="button" data-act="paste">Paste</button>
     <button type="button" data-act="upload" id="upload-btn" hidden>Upload file to the server</button>
+    <button type="button" data-act="history">Command history</button>
     <div class="row">
       <span>Text size</span>
       <button type="button" data-act="smaller" aria-label="Smaller text">A&minus;</button>
       <button type="button" data-act="bigger" aria-label="Bigger text">A+</button>
     </div>
     <label class="row"><span>Keep several sessions open</span><input id="multi" type="checkbox"></label>
+    <label class="row"><span>Suggest commands while typing</span><input id="hist-on" type="checkbox"></label>
     <hr>
     <p id="install-info"></p>
     <button type="button" data-act="install" id="install-btn" hidden>Install as app</button>
@@ -126,6 +132,16 @@
     <button type="button" data-act="logout">Sign out</button>
     <button type="button" data-act="dismiss" class="quiet">Close menu</button>
     <p id="version"></p>
+  </div>
+</dialog>
+
+<dialog id="hist">
+  <div class="sheet">
+    <p id="hist-title">Command history</p>
+    <input id="hist-q" type="search" placeholder="Filter" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <div id="hist-list"></div>
+    <p id="hist-empty" class="quiet" hidden></p>
+    <button type="button" data-close class="quiet">Close</button>
   </div>
 </dialog>
 

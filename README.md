@@ -183,6 +183,18 @@ In the page:
   (the new one gets a number); names are reduced to letters, digits and
   `. - _ +`. Another folder: `mcscreen --web uploads DIR`; no uploads at all:
   `mcscreen --web uploads off`.
+- **Commands from the history:** while you type at a shell prompt, matching
+  commands from the shell history are offered next to the cursor, newest
+  first. Tap one to put it on the command line (Enter is left to you); the
+  right-arrow key at the end of the line takes the first one; the cross
+  hides the list. "Command history" in the menu shows the whole list with a
+  filter. The list is the server's `~/.bash_history` (and `~/.zsh_history`)
+  plus the commands entered through the page, which are kept in the browser
+  and forgotten on sign-out. Bash writes its file only when a shell exits;
+  for commands of other open shells to show up at once, add
+  `PROMPT_COMMAND='history -a'` to `~/.bashrc`. Nothing is offered in
+  programs without a shell prompt (`$ ` or `# `). Switch it off with
+  "Suggest commands while typing" in the menu.
 - The phone's keyboard appears only when asked for: with `⌨` or a tap on the
   terminal. Scrolling, the key bar and new output never bring it up, and once
   put away it stays away.

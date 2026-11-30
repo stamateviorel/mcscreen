@@ -849,6 +849,18 @@ fn route(server: &Server, conn: &mut Conn, req: &Request, peer: SocketAddr) -> i
             ),
         ),
         ("GET", "/api/sessions") => respond_json(conn, "200 OK", &sessions_json()),
+        // Commands from the shell history, newest first (for suggestions in the page).
+        ("GET", "/api/history") => {
+            let home = PathBuf::from(env::var_os("HOME").unwrap_or_default());
+            let mut text = String::new();
+            for file in [".zsh_history", ".bash_history"] {
+                text.push_str(&read_tail(&home.join(file), HISTORY_BYTES));
+                text.push('\n');
+            }
+            let items: Vec<String> =
+                history_commands(&text).iter().map(|c| format!("\"{}\"", json_escape(c))).collect();
+            respond_json(conn, "200 OK", &format!("[{}]", items.join(",")))
+        }
         ("POST", "/api/new") => {
             let name = json_str(&body, "name").unwrap_or_default();
             if let Err(e) = valid_name(&name) {
@@ -905,6 +917,69 @@ fn route(server: &Server, conn: &mut Conn, req: &Request, peer: SocketAddr) -> i
         }
         _ => respond(conn, "404 Not Found", "text/plain", "", b"not found\n"),
     }
+}
+
+// ───────────────────────────── shell history ─────────────────────────────
+
+/// How much of the end of a history file is looked at.
+const HISTORY_BYTES: u64 = 512 * 1024;
+/// Most commands handed to the page.
+const HISTORY_MAX: usize = 2000;
+
+/// The last `limit` bytes of a file as text ("" if it cannot be read),
+/// starting at a line boundary.
+fn read_tail(path: &Path, limit: u64) -> String {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(path) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let cut = len > limit;
+    if cut && f.seek(SeekFrom::Start(len - limit)).is_err() {
+        return String::new();
+    }
+    let mut data = Vec::new();
+    if f.take(limit).read_to_end(&mut data).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&data).into_owned();
+    match text.find('\n') {
+        Some(i) if cut => text[i + 1..].to_string(), // drop the line that was cut in two
+        _ => text,
+    }
+}
+
+/// Commands of a bash or zsh history file, newest first, each one once.
+/// Time stamps (`#1700000000`, `: 1700000000:0;`) are left out, and so is
+/// anything that is not a plain single line of reasonable length.
+fn history_commands(text: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in text.lines().rev() {
+        let mut cmd = line.trim_end();
+        if let Some(rest) = cmd.strip_prefix(": ") {
+            // zsh: ": <time>:<seconds>;command"
+            if let Some((stamp, c)) = rest.split_once(';') {
+                if stamp.chars().all(|ch| ch.is_ascii_digit() || ch == ':') {
+                    cmd = c;
+                }
+            }
+        }
+        let stamp = cmd.len() > 1 && cmd.starts_with('#') && cmd[1..].chars().all(|c| c.is_ascii_digit());
+        if cmd.trim().is_empty()
+            || stamp
+            || cmd.chars().count() > 400
+            || cmd.chars().any(char::is_control)
+            || cmd.ends_with('\\')
+        {
+            continue;
+        }
+        if seen.insert(cmd) {
+            out.push(cmd.to_string());
+            if out.len() >= HISTORY_MAX {
+                break;
+            }
+        }
+    }
+    out
 }
 
 // ───────────────────────────── file upload ─────────────────────────────
@@ -1984,6 +2059,17 @@ mod tests {
         assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
         assert_eq!(query_param("id=1.a&cols=80", "cols"), Some("80"));
         assert_eq!(percent_decode("12.a%20b%2Fc"), "12.a b/c");
+    }
+
+    #[test]
+    fn history_is_newest_first_and_clean() {
+        let text = "ls -la\n#1700000000\ngit status\nls -la\n: 1700000001:0;make test\n\n  \n\
+                    echo one \\\ntwo\ncat a\tb\ngit status\n";
+        assert_eq!(history_commands(text), ["git status", "two", "make test", "ls -la"]);
+        assert_eq!(history_commands(""), Vec::<String>::new());
+        let long = "x".repeat(401);
+        assert_eq!(history_commands(&format!("{long}\nok\n")), ["ok"]);
+        assert_eq!(read_tail(Path::new("/nonexistent/history"), 100), "");
     }
 
     #[test]

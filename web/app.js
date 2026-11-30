@@ -337,6 +337,11 @@ function setMod(name, on) {
 function typed(view, text) {
   if (view.stopRoll) view.stopRoll();
   hideSelBar();
+  if (text === '\r') {
+    noteCommand(view);
+    hist.muted = false;
+  }
+  view.lastKey = performance.now();
   if (state.ctrl && text.length === 1) {
     const c = text.toUpperCase().charCodeAt(0);
     if (c >= 64 && c <= 95) text = String.fromCharCode(c - 64);
@@ -367,8 +372,12 @@ function createView(id) {
   term.open(el);
   const view = { id, el, term, fit, ws: null, tries: 0, closing: false, blocked: null, retry: null,
     carry: new Uint8Array(0) };
-  term.onScroll(() => { if (id === state.current) { showBottomButton(); placeHandles(view); } });
-  term.onWriteParsed(() => { if (id === state.current) showBottomButton(); });
+  term.onScroll(() => { if (id === state.current) { showBottomButton(); placeHandles(view); scheduleSuggest(); } });
+  term.onWriteParsed(() => {
+    view.lastWrite = performance.now();
+    if (id === state.current) { showBottomButton(); scheduleSuggest(); }
+  });
+  term.onCursorMove(() => { if (id === state.current) scheduleSuggest(); });
   term.onData((text) => typed(view, text));
   term.onBinary((text) => {
     const frame = new Uint8Array(text.length + 1);
@@ -379,6 +388,12 @@ function createView(id) {
   // Windows-style keys: Ctrl+C copies when something is selected (otherwise
   // it interrupts, as always), Ctrl+V pastes. Ctrl+Shift+C / V work too.
   term.attachCustomKeyEventHandler((ev) => {
+    // Right arrow at the end of the command line takes the first suggestion.
+    if (ev.type === 'keydown' && ev.key === 'ArrowRight' && !ev.ctrlKey && !ev.altKey && !ev.metaKey
+        && !ev.shiftKey && acceptSuggestion(view)) {
+      ev.preventDefault();
+      return false;
+    }
     if (ev.type !== 'keydown' || !ev.ctrlKey || ev.altKey || ev.metaKey) return true;
     const key = ev.key.toLowerCase();
     if (key === 'c' && (term.hasSelection() || ev.shiftKey)) {
@@ -733,6 +748,7 @@ function closeView(id, gone) {
     showOverlay(null);
     $('#bottom').hidden = true;
     hideSelBar();
+    hideSuggestions();
     const next = [...state.open.keys()].pop();
     if (next) show(next);
   }
@@ -751,6 +767,7 @@ function show(id) {
   showBottomButton();
   applyKeyboard(view);
   view.term.focus();
+  scheduleSuggest();
 }
 
 function openSession(id) {
@@ -787,6 +804,7 @@ function layout() {
     try { view.fit.fit(); } catch (_) { /* not laid out yet */ }
   }
   chipArrows();
+  scheduleSuggest();
 }
 
 window.addEventListener('resize', layout);
@@ -847,6 +865,7 @@ $('#keys').addEventListener('pointerdown', (ev) => {
   if (btn.dataset.mod) {
     setMod(btn.dataset.mod, !state[btn.dataset.mod]);
   } else if (btn.dataset.seq) {
+    if (btn.dataset.seq === 'right' && acceptSuggestion(view)) return;
     const press = () => typed(view, keySequence(btn.dataset.seq, view.term));
     press();
     // Held down, a key repeats like on a real keyboard.
@@ -989,6 +1008,7 @@ $('#more').addEventListener('click', () => {
     b.hidden = needs && !has;
   }
   $('#multi').checked = state.multi;
+  $('#hist-on').checked = hist.on;
   showInstallState();
   $('#menu').showModal();
 });
@@ -1072,6 +1092,11 @@ $('#menu').addEventListener('click', async (ev) => {
     if (prompt) prompt.prompt();
     return;
   }
+  if (act === 'history') {
+    $('#menu').close();
+    openHistory();
+    return;
+  }
   if (act === 'upload') {
     $('#menu').close();
     $('#file').click(); // the phone's own picker: files, photos, camera
@@ -1115,6 +1140,11 @@ $('#menu').addEventListener('click', async (ev) => {
       await pasteInto(view);
     } else if (act === 'logout') {
       await api('/api/logout', {});
+      // Signed out: the commands kept on this device go too.
+      hist.own = [];
+      hist.server = [];
+      mergeHistory();
+      localStorage.removeItem('hist-own');
       showLogin();
       return;
     }
@@ -1123,6 +1153,220 @@ $('#menu').addEventListener('click', async (ev) => {
   }
   refocus();
 });
+
+// ───────────── command history ─────────────
+// While a command is typed at a shell prompt, matching commands from the
+// history are offered next to the cursor. They come from the server's shell
+// history file plus the commands entered through this page (the file is only
+// written when a shell exits, so those would be missing otherwise).
+
+const hist = {
+  on: localStorage.getItem('hist') !== '0',
+  server: [],   // from the server, newest first
+  own: [],      // entered through this page, newest first
+  all: [],      // both, each command once
+  loaded: 0,    // when the server list was fetched
+  shown: [],    // what the popup offers right now
+  muted: false, // closed with the cross, until the next command line
+  timer: 0,
+};
+try {
+  hist.own = JSON.parse(localStorage.getItem('hist-own') || '[]').filter((c) => typeof c === 'string');
+} catch (_) { hist.own = []; }
+
+function mergeHistory() {
+  hist.all = [...new Set([...hist.own, ...hist.server])];
+}
+mergeHistory();
+
+async function loadHistory() {
+  hist.loaded = Date.now();
+  try {
+    const list = await api('/api/history');
+    if (Array.isArray(list)) hist.server = list.filter((c) => typeof c === 'string');
+    mergeHistory();
+  } catch (_) { /* keeps what it has */ }
+}
+
+function rememberCommand(cmd) {
+  hist.own = [cmd, ...hist.own.filter((c) => c !== cmd)].slice(0, 300);
+  mergeHistory();
+  try { localStorage.setItem('hist-own', JSON.stringify(hist.own)); } catch (_) { /* storage full */ }
+}
+
+// The command line the cursor is on: what is typed after the shell prompt
+// (`typed`, up to the cursor) and what follows the cursor (`rest`). Null when
+// the line does not look like a shell prompt ("... $ " or "... # "), so no
+// suggestions appear in editors and other programs.
+function promptLine(view) {
+  const buf = view.term.buffer.active;
+  if (buf.viewportY !== buf.baseY) return null; // scrolled back
+  const row = buf.baseY + buf.cursorY;
+  const line = buf.getLine(row);
+  if (!line) return null;
+  let before = line.translateToString(false, 0, buf.cursorX);
+  let rest = line.translateToString(false, buf.cursorX);
+  // A long command runs over several rows of the screen.
+  let top = row;
+  for (let l = line; l && l.isWrapped && top > 0;) {
+    top--;
+    l = buf.getLine(top);
+    if (l) before = l.translateToString(false) + before;
+  }
+  for (let r = row + 1, l = buf.getLine(r); l && l.isWrapped; r++, l = buf.getLine(r)) {
+    rest += l.translateToString(false);
+  }
+  const prompt = /[$#%] /.exec(before);
+  if (!prompt) return null;
+  const cut = prompt.index + 2;
+  return { prefix: before.slice(0, cut), typed: before.slice(cut), rest: rest.trimEnd(), row, top };
+}
+
+// Enter was pressed at a shell prompt: keep the command for later suggestions.
+// It is read from the screen, so input that is not shown (passwords) is never
+// kept. When the last keys have not been echoed yet, the line is read a moment
+// later instead, from where it then stands in the output.
+function noteCommand(view) {
+  const p = promptLine(view);
+  if (!p || p.typed.startsWith(' ')) return; // a leading space means "do not keep", as in bash
+  const keep = (text) => {
+    const cmd = text.trim();
+    if (cmd && cmd.length <= 400) rememberCommand(cmd);
+  };
+  if ((view.lastWrite || 0) >= (view.lastKey || 0)) return keep(p.typed + p.rest);
+  setTimeout(() => {
+    if (!state.open.has(view.id)) return;
+    const buf = view.term.buffer.active;
+    let text = '';
+    for (let r = p.top, l = buf.getLine(r); l && (r === p.top || l.isWrapped); r++, l = buf.getLine(r)) {
+      text += l.translateToString(false);
+    }
+    if (text.startsWith(p.prefix)) keep(text.slice(p.prefix.length));
+  }, 350);
+}
+
+function hideSuggestions() {
+  hist.shown = [];
+  $('#sugg').hidden = true;
+}
+
+function suggest() {
+  const view = state.open.get(state.current);
+  const p = hist.on && view && !view.blocked && $('#selbar').hidden ? promptLine(view) : null;
+  if (p && !p.typed) hist.muted = false; // an empty command line: a new start
+  const q = p ? p.typed : '';
+  if (!p || !q.trim() || p.rest || hist.muted) return hideSuggestions();
+  // Commands that start with what is typed first, then those that contain it.
+  const starts = [], contains = [];
+  for (const cmd of hist.all) {
+    if (cmd === q) continue;
+    if (cmd.startsWith(q)) starts.push(cmd);
+    else if (q.length >= 3 && contains.length < 5 && cmd.includes(q)) contains.push(cmd);
+    if (starts.length >= 5) break;
+  }
+  const found = [...starts, ...contains].slice(0, 5);
+  if (!found.length) return hideSuggestions();
+  const box = $('#sugg');
+  if (found.join('\n') !== hist.shown.join('\n')) {
+    hist.shown = found;
+    const list = $('#sugg-list');
+    list.replaceChildren();
+    for (const cmd of found) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'sugg-item';
+      b.textContent = cmd;
+      b.title = cmd;
+      list.append(b);
+    }
+  }
+  // Above the command line when there is room (the usual case, with the
+  // prompt at the bottom), otherwise below it.
+  box.hidden = false;
+  const area = $('#terms').getBoundingClientRect();
+  const first = view.cellBox({ col: 0, row: p.top }), last = view.cellBox({ col: 0, row: p.row });
+  if (!last) return hideSuggestions();
+  const h = box.offsetHeight;
+  const above = (first || last).top - area.top - h - 4;
+  const up = above >= 0;
+  box.classList.toggle('up', up);
+  box.style.top = `${up ? above : Math.min(area.height - h, last.bottom - area.top + 4)}px`;
+}
+
+function scheduleSuggest() {
+  if (hist.on && Date.now() - hist.loaded > 120000) loadHistory();
+  clearTimeout(hist.timer);
+  hist.timer = setTimeout(suggest, 60);
+}
+
+// Put a command on the command line in place of what is typed there.
+function insertCommand(view, cmd) {
+  if (promptLine(view)) sendKeys(view, `\x05\x15${cmd}`); // Ctrl+E Ctrl+U: empty the line first
+  else view.term.paste(cmd);
+}
+
+// The first suggestion, taken with the right-arrow key at the end of the line.
+function acceptSuggestion(view) {
+  if ($('#sugg').hidden || !hist.shown.length) return false;
+  insertCommand(view, hist.shown[0]);
+  return true;
+}
+
+$('#sugg').addEventListener('pointerdown', (ev) => ev.preventDefault()); // the terminal keeps the focus
+$('#sugg').addEventListener('click', (ev) => {
+  const view = state.open.get(state.current);
+  if (ev.target.closest('#sugg-close')) {
+    hist.muted = true;
+    return hideSuggestions();
+  }
+  const item = ev.target.closest('.sugg-item');
+  if (item && view) insertCommand(view, item.textContent);
+});
+
+$('#hist-on').addEventListener('change', (ev) => {
+  hist.on = ev.target.checked;
+  localStorage.setItem('hist', hist.on ? '1' : '0');
+  suggest();
+});
+
+// The whole history, with a filter.
+function renderHistoryList() {
+  const q = $('#hist-q').value.trim().toLowerCase();
+  const list = $('#hist-list');
+  list.replaceChildren();
+  let n = 0;
+  for (const cmd of hist.all) {
+    if (q && !cmd.toLowerCase().includes(q)) continue;
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'sugg-item';
+    b.textContent = cmd;
+    list.append(b);
+    if (++n >= 100) break;
+  }
+  $('#hist-empty').hidden = n > 0;
+  $('#hist-empty').textContent = hist.all.length ? 'Nothing matches.' : 'No commands in the history yet.';
+}
+
+async function openHistory() {
+  $('#hist-q').value = '';
+  renderHistoryList();
+  $('#hist').showModal();
+  await loadHistory();
+  if ($('#hist').open) renderHistoryList();
+}
+$('#hist-q').addEventListener('input', renderHistoryList);
+$('#hist').addEventListener('click', (ev) => {
+  const view = state.open.get(state.current);
+  const item = ev.target.closest('.sugg-item');
+  if (item && view) {
+    $('#hist').close();
+    insertCommand(view, item.textContent);
+  } else if (ev.target === $('#hist') || ev.target.closest('[data-close]')) {
+    $('#hist').close();
+  }
+});
+$('#hist').addEventListener('close', refocus);
 
 // ───────────── upload ─────────────
 // A file is stored on the server (in its upload folder) and its path is then
@@ -1283,6 +1527,7 @@ async function startApp() {
   $('#app').hidden = false;
   layout();
   try { state.upload = (await api('/api/me')).upload || 0; } catch (_) { state.upload = 0; }
+  loadHistory();
   $('#upload-btn').hidden = !state.upload;
   await refresh();
   clearInterval(state.timer);
