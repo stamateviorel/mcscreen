@@ -378,6 +378,14 @@ function createView(id) {
     if (id === state.current) { showBottomButton(); scheduleSuggest(); }
   });
   term.onCursorMove(() => { if (id === state.current) scheduleSuggest(); });
+  // The word a phone keyboard is still composing.
+  view.composing = '';
+  for (const name of ['compositionstart', 'compositionupdate', 'compositionend', 'blur']) {
+    term.textarea.addEventListener(name, (ev) => {
+      view.composing = name === 'compositionupdate' ? (ev.data || '') : '';
+      if (id === state.current) scheduleSuggest();
+    });
+  }
   term.onData((text) => typed(view, text));
   term.onBinary((text) => {
     const frame = new Uint8Array(text.length + 1);
@@ -1254,7 +1262,9 @@ function suggest() {
   const view = state.open.get(state.current);
   const p = hist.on && view && !view.blocked && $('#selbar').hidden ? promptLine(view) : null;
   if (p && !p.typed) hist.muted = false; // an empty command line: a new start
-  const q = p ? p.typed : '';
+  // A phone keyboard holds a word back until it is finished (shown underlined):
+  // that part is not on the command line yet, but it counts as typed.
+  const q = p ? p.typed + (view.composing || '') : '';
   if (!p || !q.trim() || p.rest || hist.muted) return hideSuggestions();
   // Commands that start with what is typed first, then those that contain it.
   const starts = [], contains = [];
@@ -1301,8 +1311,20 @@ function scheduleSuggest() {
 
 // Put a command on the command line in place of what is typed there.
 function insertCommand(view, cmd) {
-  if (promptLine(view)) sendKeys(view, `\x05\x15${cmd}`); // Ctrl+E Ctrl+U: empty the line first
-  else view.term.paste(cmd);
+  const put = () => {
+    if (promptLine(view)) sendKeys(view, `\x05\x15${cmd}`); // Ctrl+E Ctrl+U: empty the line first
+    else view.term.paste(cmd);
+  };
+  if (!view.composing) return put();
+  // The keyboard still holds an unfinished word. Leaving the input makes it
+  // hand the word over; once that has arrived the line is replaced.
+  const input = view.term.textarea;
+  view.composing = '';
+  input.blur();
+  setTimeout(() => {
+    put();
+    view.term.focus();
+  }, 120);
 }
 
 // The first suggestion, taken with the right-arrow key at the end of the line.

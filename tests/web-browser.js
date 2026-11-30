@@ -449,6 +449,21 @@ const current = (page) => page.evaluate(() => state.current);
   await page.locator('#keys [data-mod=ctrl]').tap(); await page.keyboard.type('c');
   await sleep(300);
   check('what is typed inside a program is not kept', !(await page.evaluate(() => hist.own.includes('echo hi'))));
+  // a phone keyboard holds the word back while it is typed (composition)
+  const compose = (type, data) => page.evaluate(([type, data]) => {
+    const ta = state.open.get(state.current).term.textarea;
+    ta.dispatchEvent(new CompositionEvent(type, { data, bubbles: true }));
+  }, [type, data]);
+  await compose('compositionstart', '');
+  await compose('compositionupdate', 'ech');
+  await compose('compositionupdate', 'echo');
+  check('a word still held by the phone keyboard already brings suggestions', await waitSugg((l) => l && l.length >= 2 && l.every((c) => c.startsWith('echo'))), JSON.stringify(await sugg()));
+  await page.locator('#sugg .sugg-item').first().tap();
+  await compose('compositionend', '');
+  check('tapping one then puts the command on the command line', await waitFor(async () => /^echo (own|history)/.test((await cmdLine()) || ''), 3000), JSON.stringify(await cmdLine()));
+  check('and the terminal has the focus again', await waitFor(() => focused(), 2000));
+  await page.locator('#keys [data-mod=ctrl]').tap(); await page.keyboard.type('u');
+  await sleep(300);
   // the whole history, with a filter
   await page.locator('#more').tap();
   await page.locator('#menu [data-act=history]').tap();
