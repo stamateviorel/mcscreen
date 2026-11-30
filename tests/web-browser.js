@@ -398,6 +398,34 @@ const current = (page) => page.evaluate(() => state.current);
   check('and nothing of it stays on the server', leftovers.length === 0, JSON.stringify(leftovers));
   check('the command line was left alone', !(await text(page)).includes('slow.bin'));
   check('the terminal has the focus again', await focused());
+  // ── more sessions than fit in the top row ──
+  const arrows = () => page.evaluate(() => ({ left: !document.querySelector('#chips-left').hidden, right: !document.querySelector('#chips-right').hidden }));
+  let ar = await arrows();
+  check('few sessions: no arrows on the session row', !ar.left && !ar.right, JSON.stringify(ar));
+  const extra = ['one-long-session', 'two-long-session', 'three-long-session', 'four-long-session', 'five-long-session'];
+  for (const n of extra) execSync(`screen -dmS ${n}`);
+  await waitFor(async () => (await page.locator('#chips .chip').count()) >= 7, 8000);
+  await page.evaluate(() => { document.querySelector('#chips').scrollLeft = 0; });
+  await sleep(300);
+  ar = await arrows();
+  check('many sessions: an arrow shows there are more to the right', ar.right && !ar.left, JSON.stringify(ar));
+  await page.screenshot({ path: `${SHOTS}/12-more-sessions.png` });
+  await page.locator('#chips-right').tap();
+  await sleep(700);
+  ar = await arrows();
+  check('tapping it scrolls the row, and an arrow to the left appears', ar.left && (await page.evaluate(() => document.querySelector('#chips').scrollLeft)) > 50, JSON.stringify(ar));
+  await page.evaluate(() => { const c = document.querySelector('#chips'); c.scrollLeft = c.scrollWidth; });
+  await sleep(400);
+  ar = await arrows();
+  check('at the far end only the left arrow is left', ar.left && !ar.right, JSON.stringify(ar));
+  check('the arrows leave the focus with the terminal', await focused());
+  await waitFor(async () => {
+    for (const n of extra) { try { execSync(`screen -S ${n} -X quit`, { stdio: 'ignore' }); } catch (_) { /* gone, or busy: again */ } }
+    return !extra.some((n) => screenLs().includes(`.${n}\t`));
+  }, 10000);
+  await waitFor(async () => (await page.locator('#chips .chip').count()) <= 2, 8000);
+  ar = await arrows();
+  check('sessions gone: the arrows go too', !ar.left && !ar.right, JSON.stringify(ar));
   await type(page, 'clear; echo first-tab-mark');
   await waitText(page, 'first-tab-mark');
 

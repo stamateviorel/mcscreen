@@ -160,6 +160,9 @@ In the page:
   the program instead.
 - The page title shows the open session and the programs in its tabs, so
   browser tabs are easy to tell apart.
+- When there are more sessions than fit in the top row, arrows at its ends
+  show that there are more that way; tap one to move along. (Inside a
+  session in the terminal, the top bar shows `<` and `>` the same way.)
 - **Pinch** with two fingers to make the text bigger or smaller.
 - **Copy and paste by touch:** hold a finger on a word to select it, keep
   dragging to select more; lifting the finger copies it and shows a small bar

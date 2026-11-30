@@ -25,7 +25,11 @@
 
 <div id="app" hidden>
   <header id="top">
-    <div id="chips" role="tablist" aria-label="Sessions"></div>
+    <div id="chipwrap">
+      <div id="chips" role="tablist" aria-label="Sessions"></div>
+      <button id="chips-left" class="chips-more" type="button" hidden tabindex="-1" aria-label="Sessions further left">&lsaquo;</button>
+      <button id="chips-right" class="chips-more" type="button" hidden tabindex="-1" aria-label="Sessions further right">&rsaquo;</button>
+    </div>
     <button id="add" type="button" title="New session" aria-label="New session">+</button>
     <button id="more" type="button" title="Menu" aria-label="Menu">&#8942;</button>
   </header>

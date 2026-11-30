@@ -82,29 +82,77 @@ fn session_tabs(pid: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Which sessions of the top bar fit into `width` columns, given the width
+/// of each entry: (first, one past the last). When not all fit, the range is
+/// chosen around the current session and 4 columns are kept for the "<" and
+/// ">" markers that tell there is more.
+fn bar_window(widths: &[usize], current: Option<usize>, width: usize) -> (usize, usize) {
+    const LABEL: usize = 10; // " Sessions:"
+    let avail = width.saturating_sub(LABEL);
+    if widths.is_empty() || widths.iter().sum::<usize>() <= avail {
+        return (0, widths.len());
+    }
+    let avail = avail.saturating_sub(4);
+    let c = current.unwrap_or(0).min(widths.len() - 1);
+    let (mut start, mut end, mut used) = (c, c + 1, widths[c]);
+    while start > 0 && used + widths[start - 1] <= avail {
+        start -= 1;
+        used += widths[start];
+    }
+    while end < widths.len() && used + widths[end] <= avail {
+        used += widths[end];
+        end += 1;
+    }
+    (start, end)
+}
+
 /// Top bar inside a session: every session, the current one highlighted, tabs
-/// in parentheses for sessions that have more than one. When the list is too
-/// long screen scrolls it (cutting with "...") so the current session stays
-/// visible.
-fn sessions_bar(list: &[Session], current_id: &str) -> String {
+/// in parentheses for sessions that have more than one. When the list is
+/// wider than the terminal (`width` columns), only the part around the
+/// current session is shown, with "<" and ">" where more sessions follow.
+/// (Should the estimate be off, screen still cuts the line with "...".)
+fn sessions_bar(list: &[Session], current_id: &str, width: usize) -> String {
     let st = setup::bar_style(config());
     let (normal, label, hi, bright) = (&st.normal, &st.label, &st.hi, &st.bright);
-    let mut bar = format!("{label} Sessions:{normal}");
+    // Each entry: its text for screen, and how many columns it will take.
+    let mut entries: Vec<(String, usize)> = Vec::new();
+    let mut current = None;
     for s in list.iter().filter(|s| !s.status.contains("Dead")) {
         let tabs = session_tabs(&s.pid);
         let name = bar_safe(&s.name);
+        let mut cols = name.chars().count() + 3;
+        let mut text;
         if s.id == current_id {
-            bar.push_str(&format!(" %40L>{hi} {name} {normal}"));
+            current = Some(entries.len());
+            text = format!(" %40L>{hi} {name} {normal}");
             if tabs.len() > 1 {
                 // Live tab list of the current session, active tab in brackets.
-                bar.push_str(&format!("(%-w{bright}[%n %t]{normal}%+w)"));
+                text.push_str(&format!("(%-w{bright}[%n %t]{normal}%+w)"));
+                // "(0 bash  1* vim)": number, flag, name and two spaces each.
+                cols += 2 + tabs.iter().map(|t| t.chars().count() + 6).sum::<usize>();
             }
         } else {
-            bar.push_str(&format!("  {name}"));
+            text = format!("  {name}");
+            cols = name.chars().count() + 2;
             if tabs.len() > 1 {
-                bar.push_str(&format!(" ({})", tabs.join(", ")));
+                let shown = format!(" ({})", tabs.join(", "));
+                cols += shown.chars().count();
+                text.push_str(&shown);
             }
         }
+        entries.push((text, cols));
+    }
+    let widths: Vec<usize> = entries.iter().map(|(_, w)| *w).collect();
+    let (start, end) = bar_window(&widths, current, width);
+    let mut bar = format!("{label} Sessions:{normal}");
+    if start > 0 {
+        bar.push_str(&format!("{label} <{normal}"));
+    }
+    for (text, _) in &entries[start..end] {
+        bar.push_str(text);
+    }
+    if end < entries.len() {
+        bar.push_str(&format!("{label} >{normal}"));
     }
     bar.push_str(" %<");
     bar
@@ -157,7 +205,8 @@ fn spawn_bars(target: String) -> BarUpdater {
                 // Renamed or gone; the bar keeps its last state.
                 continue;
             }
-            let bar = sessions_bar(&list, cur);
+            let width = crossterm::terminal::size().map_or(usize::MAX, |(cols, _)| usize::from(cols));
+            let bar = sessions_bar(&list, cur, width);
             if bar != last && !flag.load(Ordering::Relaxed) {
                 let _ = screen_x(cur, &["hardstatus", "string", &bar]);
                 last = bar;
@@ -1696,6 +1745,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_bar_shows_the_part_around_the_current_session() {
+        let w = [10, 10, 10, 10, 10, 10];
+        // Everything fits: no markers needed.
+        assert_eq!(bar_window(&w, Some(3), 70), (0, 6));
+        assert_eq!(bar_window(&[], None, 80), (0, 0));
+        // 44 columns: 10 for the label, 4 for the markers, room for three.
+        assert_eq!(bar_window(&w, Some(0), 44), (0, 3));
+        assert_eq!(bar_window(&w, Some(3), 44), (1, 4));
+        assert_eq!(bar_window(&w, Some(5), 44), (3, 6));
+        // The current session is shown even when it alone is too wide.
+        assert_eq!(bar_window(&w, Some(2), 12), (2, 3));
+        assert_eq!(bar_window(&w, None, 44), (0, 3));
+    }
 
     #[test]
     fn parses_screen_ls() {

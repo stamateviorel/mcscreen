@@ -83,6 +83,21 @@ async function refresh() {
   renderChips();
 }
 
+// Arrows at the ends of the session row tell that more sessions lie that way.
+function chipArrows() {
+  const box = $('#chips');
+  $('#chips-left').hidden = box.scrollLeft <= 2;
+  $('#chips-right').hidden = box.scrollLeft + box.clientWidth >= box.scrollWidth - 2;
+}
+$('#chips').addEventListener('scroll', chipArrows, { passive: true });
+for (const [id, dir] of [['#chips-left', -1], ['#chips-right', 1]]) {
+  $(id).addEventListener('pointerdown', (ev) => ev.preventDefault()); // the terminal keeps the focus
+  $(id).addEventListener('click', () => {
+    const box = $('#chips');
+    box.scrollBy({ left: dir * box.clientWidth * 0.7 });
+  });
+}
+
 function renderChips() {
   const box = $('#chips');
   box.replaceChildren();
@@ -108,6 +123,7 @@ function renderChips() {
   }
   const current = box.querySelector('.current');
   if (current) current.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  chipArrows();
   // Page title: the session on screen and the programs in its tabs.
   const shown = state.sessions.find((s) => s.id === state.current);
   document.title = shown
@@ -770,6 +786,7 @@ function layout() {
   if (view) {
     try { view.fit.fit(); } catch (_) { /* not laid out yet */ }
   }
+  chipArrows();
 }
 
 window.addEventListener('resize', layout);

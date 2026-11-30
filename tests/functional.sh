@@ -237,6 +237,21 @@ for mode in "# defaults" "clickable_bars = on"; do
   keys C-a d; menu; keys F10
 done
 
+echo "──────── more sessions than fit in the top bar ────────"
+top(){ scr | sed -n 1p; }
+wtop(){ SECONDS=0; until top | grep -q -- "$1"; do [ $SECONDS -gt 8 ] && return 1; done; return 0; }
+for mode in "# defaults" "clickable_bars = on"; do
+  echo "$mode" > "$CFG"; $BIN --setup >/dev/null
+  allquit; for n in alpha bravo charlie delta echo foxtrot; do screen -dmS sess-$n; done
+  start 60 30; keys Home Enter
+  chk "[$mode] first session: '>' tells there are more to the right" wtop '> *$'
+  chk "[$mode] and no '<' at the left" bash -c "! $T capture-pane -p -t m | sed -n 1p | grep -q 'Sessions: \?<'"
+  keys F3
+  chk "[$mode] last session: '<' tells there are more to the left" wtop 'Sessions: \?<'
+  chk "[$mode] and no '>' at the right" bash -c "! $T capture-pane -p -t m | sed -n 1p | grep -q '> *\$'"
+  keys F12; menu; keys F10
+done
+
 echo "──────── killed or hung up: the terminal is given back ────────"
 mflag(){ $T display-message -p -t m "#{mouse_any_flag}#{mouse_all_flag}"; }
 for mode in "# defaults" "clickable_bars = on"; do
